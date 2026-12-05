@@ -76,11 +76,18 @@ Skills in `skills/` teach the agent the workflows: getting started, LitCo Resear
 ## Commands
 
 ```
-litco-mcp                 run the stdio MCP server
-litco-mcp login [--client cursor|claude-code|grokbot|other] [--name "…"]
-litco-mcp whoami          show who the connection acts as
-litco-mcp logout          forget the saved token (revoke it in LitCo too)
+litco-mcp [--firm <slug> | --url <https://...>] [--read-only]
+                          run the stdio MCP server
+litco-mcp login [--firm <slug> | --url <https://...>] [--client cursor|claude-code|grokbot|other] [--name "…"]
+litco-mcp firms           list saved firm profiles
+litco-mcp use <firm>      switch the active firm profile
+litco-mcp whoami [--firm <slug> | --url <https://...>]
+                          show who the connection acts as
+litco-mcp logout [--firm <slug> | --all]
+                          forget a saved token (revoke it in LitCo too)
 ```
+
+If your firm uses its own LitCo address (for example `https://acme.litco.ai`), pass `--firm acme` or `--url https://acme.litco.ai` to `login`. The address is saved with the token in `~/.config/litco/connection.json`, so you can switch across firms with `litco-mcp use <firm>` (or `--firm <slug>` at startup) without overwriting another firm's token. A token saved for one origin is never sent to a different origin.
 
 ## Revoking
 

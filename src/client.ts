@@ -9,17 +9,20 @@
 //   3. The credentials file `litco-mcp login` writes
 //      (~/.config/litco/connection.json, mode 0600).
 //
-// The token is sent only as `Authorization: Bearer …` to LITCO_API_BASE_URL
-// (https only, except localhost). It is never logged, never written anywhere
-// but the 0600 credentials file, and no acting-for header is ever sent: a
-// connection token names one person and cannot act for anyone else.
+// The token is sent only as `Authorization: Bearer …` to the resolved LitCo
+// origin (https only, except localhost). A stored credential is bound to the
+// origin it was issued for and is never sent to a different origin. It is
+// never logged, never written anywhere but the 0600 credentials file, and no
+// acting-for header is ever sent: a connection token names one person and
+// cannot act for anyone else.
 
-import { readFile, mkdir, writeFile, rm } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 export const DEFAULT_BASE_URL = "https://app.litco.ai";
 export const USER_AGENT = "litco-agent-connector/0.1.0";
+export const FIRM_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 export type CredentialKind = "connection" | "firm_key";
 
@@ -27,6 +30,38 @@ export interface Credential {
   kind: CredentialKind;
   token: string;
   source: "env:LITCO_CONNECTION_TOKEN" | "env:LITCO_API_KEY" | "file";
+  /** Origin this stored credential belongs to (always set when source === "file"). */
+  baseUrl?: string;
+  /** Profile name when loaded from the credentials file. */
+  profile?: string;
+}
+
+export interface StoredProfile {
+  token: string;
+  baseUrl: string;
+  savedAt?: string;
+}
+
+export interface ProfileSummary {
+  name: string;
+  baseUrl: string;
+  active: boolean;
+  savedAt?: string;
+}
+
+export interface ResolveOptions {
+  baseUrl?: string;
+  firm?: string;
+}
+
+export interface ResolvedConnection {
+  baseUrl: string;
+  credential: Credential;
+}
+
+interface CredentialStore {
+  activeProfile: string | null;
+  profiles: Record<string, StoredProfile>;
 }
 
 const TOKEN_RE = /^(lku|lkf)_[A-Za-z0-9_-]{43}$/;
@@ -50,19 +85,65 @@ export class ConfigError extends Error {
   }
 }
 
-export function resolveBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
-  const raw = envValue(env.LITCO_API_BASE_URL) ?? DEFAULT_BASE_URL;
+export function validateFirmSlug(slug: string): string {
+  const trimmed = slug.trim();
+  if (!FIRM_SLUG_RE.test(trimmed)) {
+    throw new ConfigError(
+      "Firm slug must be 1–63 lowercase letters, digits, or hyphens, starting with a letter or digit.",
+    );
+  }
+  return trimmed;
+}
+
+export function firmBaseUrl(slug: string): string {
+  return `https://${validateFirmSlug(slug)}.litco.ai`;
+}
+
+export function normalizeBaseUrl(raw: string, label = "LITCO_API_BASE_URL"): string {
   let url: URL;
   try {
-    url = new URL(raw);
+    url = new URL(raw.trim());
   } catch {
-    throw new ConfigError("LITCO_API_BASE_URL is not a valid URL.");
+    throw new ConfigError(`${label} is not a valid URL.`);
   }
-  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1";
+  if (url.username || url.password) {
+    throw new ConfigError(`${label} must not include credentials.`);
+  }
+  const local =
+    url.hostname === "localhost" ||
+    url.hostname === "127.0.0.1" ||
+    url.hostname === "::1" ||
+    url.hostname === "[::1]";
   if (url.protocol !== "https:" && !(local && url.protocol === "http:")) {
-    throw new ConfigError("LITCO_API_BASE_URL must use https (http is allowed only for localhost).");
+    throw new ConfigError(`${label} must use https (http is allowed only for localhost).`);
   }
   return url.origin;
+}
+
+export function profileNameFromBaseUrl(baseUrl: string): string {
+  const url = new URL(normalizeBaseUrl(baseUrl, "baseUrl"));
+  const host = url.hostname.toLowerCase();
+  const portSuffix = url.port ? `:${url.port}` : "";
+  if (!portSuffix) {
+    const match = host.match(/^([a-z0-9][a-z0-9-]{0,62})\.(?:inst\.)?litco\.ai$/);
+    if (match) return match[1]!;
+  }
+  return `${host}${portSuffix}`;
+}
+
+export function resolveBaseUrl(
+  env: NodeJS.ProcessEnv = process.env,
+  opts: ResolveOptions & { fallback?: string } = {},
+): string {
+  if (opts.firm !== undefined && opts.baseUrl !== undefined) {
+    throw new ConfigError("Pass either --firm or --url, not both.");
+  }
+  if (opts.baseUrl !== undefined) return normalizeBaseUrl(opts.baseUrl, "--url");
+  if (opts.firm !== undefined) return firmBaseUrl(opts.firm);
+  const fromEnv = envValue(env.LITCO_API_BASE_URL);
+  if (fromEnv) return normalizeBaseUrl(fromEnv, "LITCO_API_BASE_URL");
+  if (opts.fallback !== undefined) return normalizeBaseUrl(opts.fallback, "baseUrl");
+  return DEFAULT_BASE_URL;
 }
 
 /** An env value the host left as a literal `${VAR}` placeholder counts as unset. */
@@ -71,7 +152,110 @@ function envValue(v: string | undefined): string | undefined {
   return t && !/^\$\{[A-Za-z0-9_]+\}$/.test(t) ? t : undefined;
 }
 
-export async function resolveCredential(env: NodeJS.ProcessEnv = process.env): Promise<Credential | null> {
+function parseStoredProfile(entry: unknown, fallbackUrl = DEFAULT_BASE_URL): StoredProfile | null {
+  if (!entry || typeof entry !== "object") return null;
+  const raw = entry as { token?: unknown; baseUrl?: unknown; savedAt?: unknown };
+  if (typeof raw.token !== "string" || tokenKind(raw.token) !== "connection") return null;
+  const rawUrl = typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? raw.baseUrl : fallbackUrl;
+  const baseUrl = normalizeBaseUrl(rawUrl, "Saved connection baseUrl");
+  const savedAt = typeof raw.savedAt === "string" ? raw.savedAt : undefined;
+  return savedAt ? { token: raw.token.trim(), baseUrl, savedAt } : { token: raw.token.trim(), baseUrl };
+}
+
+async function readCredentialStore(env: NodeJS.ProcessEnv = process.env): Promise<CredentialStore> {
+  let text: string;
+  try {
+    text = await readFile(credentialsPath(env), "utf8");
+  } catch {
+    return { activeProfile: null, profiles: {} };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { activeProfile: null, profiles: {} };
+  }
+  if (!parsed || typeof parsed !== "object") return { activeProfile: null, profiles: {} };
+  const raw = parsed as {
+    token?: unknown;
+    baseUrl?: unknown;
+    savedAt?: unknown;
+    activeProfile?: unknown;
+    profiles?: unknown;
+  };
+
+  const profiles: Record<string, StoredProfile> = Object.create(null);
+  if (raw.profiles && typeof raw.profiles === "object" && !Array.isArray(raw.profiles)) {
+    for (const [name, entry] of Object.entries(raw.profiles as Record<string, unknown>)) {
+      if (!name.trim() || name === "__proto__" || name === "constructor" || name === "prototype") continue;
+      const profile = parseStoredProfile(entry);
+      if (profile) profiles[name] = profile;
+    }
+  }
+
+  // Legacy single-credential format: `{ token, baseUrl?, savedAt? }`.
+  if (Object.keys(profiles).length === 0) {
+    const legacy = parseStoredProfile(raw);
+    if (legacy) {
+      const name = profileNameFromBaseUrl(legacy.baseUrl);
+      profiles[name] = legacy;
+      return { activeProfile: name, profiles };
+    }
+    return { activeProfile: null, profiles: {} };
+  }
+
+  const active =
+    typeof raw.activeProfile === "string" && profiles[raw.activeProfile]
+      ? raw.activeProfile
+      : Object.keys(profiles)[0]!;
+  return { activeProfile: active, profiles };
+}
+
+async function writeCredentialStore(store: CredentialStore, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const path = credentialsPath(env);
+  const names = Object.keys(store.profiles);
+  if (names.length === 0) {
+    await rm(path, { force: true });
+    return path;
+  }
+  const activeName = store.activeProfile && store.profiles[store.activeProfile] ? store.activeProfile : names[0]!;
+  const active = store.profiles[activeName]!;
+  // Keep top-level token/baseUrl/savedAt mirrored to the active profile so
+  // legacy readers remain compatible while multi-firm profiles live alongside.
+  const payload = {
+    token: active.token,
+    baseUrl: active.baseUrl,
+    ...(active.savedAt ? { savedAt: active.savedAt } : {}),
+    activeProfile: activeName,
+    profiles: store.profiles,
+  };
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writeFile(path, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+  await chmod(path, 0o600);
+  return path;
+}
+
+function findProfileByOrigin(store: CredentialStore, origin: string): [string, StoredProfile] | null {
+  if (store.activeProfile) {
+    const active = store.profiles[store.activeProfile];
+    if (active && active.baseUrl === origin) return [store.activeProfile, active];
+  }
+  for (const [name, profile] of Object.entries(store.profiles)) {
+    if (profile.baseUrl === origin) return [name, profile];
+  }
+  return null;
+}
+
+export async function resolveCredential(
+  env: NodeJS.ProcessEnv = process.env,
+  opts: ResolveOptions = {},
+): Promise<Credential | null> {
+  if (opts.firm !== undefined && opts.baseUrl !== undefined) {
+    throw new ConfigError("Pass either --firm or --url, not both.");
+  }
+  const validatedFirm = opts.firm !== undefined ? validateFirmSlug(opts.firm) : undefined;
+  const validatedUrl = opts.baseUrl !== undefined ? normalizeBaseUrl(opts.baseUrl, "--url") : undefined;
+
   const conn = envValue(env.LITCO_CONNECTION_TOKEN);
   if (conn) {
     if (tokenKind(conn) !== "connection") {
@@ -86,25 +270,188 @@ export async function resolveCredential(env: NodeJS.ProcessEnv = process.env): P
     }
     return { kind: "firm_key", token: key, source: "env:LITCO_API_KEY" };
   }
-  try {
-    const raw = JSON.parse(await readFile(credentialsPath(env), "utf8")) as { token?: unknown; baseUrl?: unknown };
-    if (typeof raw.token === "string" && tokenKind(raw.token) === "connection") {
-      return { kind: "connection", token: raw.token, source: "file" };
+
+  const envBaseUrl = envValue(env.LITCO_API_BASE_URL);
+  const validatedEnvUrl = envBaseUrl !== undefined ? normalizeBaseUrl(envBaseUrl, "LITCO_API_BASE_URL") : undefined;
+
+  const store = await readCredentialStore(env);
+  if (!store.activeProfile) return null;
+
+  if (validatedFirm !== undefined) {
+    const expectedOrigin = firmBaseUrl(validatedFirm);
+    const direct = store.profiles[validatedFirm];
+    if (direct) {
+      return {
+        kind: "connection",
+        token: direct.token,
+        source: "file",
+        baseUrl: direct.baseUrl,
+        profile: validatedFirm,
+      };
     }
-  } catch {
-    // no file — not signed in
+    const byOrigin = findProfileByOrigin(store, expectedOrigin);
+    if (byOrigin) {
+      const [name, profile] = byOrigin;
+      return { kind: "connection", token: profile.token, source: "file", baseUrl: profile.baseUrl, profile: name };
+    }
+    const active = store.profiles[store.activeProfile]!;
+    throw new ConfigError(
+      `No saved connection for firm "${validatedFirm}" (${expectedOrigin}); refusing to send the credential saved for ${active.baseUrl}. Run \`litco-mcp login --firm ${validatedFirm}\`.`,
+    );
+  }
+
+  const requestedOrigin = validatedUrl ?? validatedEnvUrl;
+  if (requestedOrigin !== undefined) {
+    const matched = findProfileByOrigin(store, requestedOrigin);
+    if (matched) {
+      const [name, profile] = matched;
+      return { kind: "connection", token: profile.token, source: "file", baseUrl: profile.baseUrl, profile: name };
+    }
+    const active = store.profiles[store.activeProfile]!;
+    throw new ConfigError(
+      `Refusing to send a credential saved for ${active.baseUrl} to ${requestedOrigin}. Run \`litco-mcp login --url ${requestedOrigin}\`, or set LITCO_CONNECTION_TOKEN explicitly.`,
+    );
+  }
+
+  const active = store.profiles[store.activeProfile]!;
+  return {
+    kind: "connection",
+    token: active.token,
+    source: "file",
+    baseUrl: active.baseUrl,
+    profile: store.activeProfile,
+  };
+}
+
+export async function resolveConnection(
+  env: NodeJS.ProcessEnv = process.env,
+  opts: ResolveOptions = {},
+): Promise<ResolvedConnection | null> {
+  const credential = await resolveCredential(env, opts);
+  if (!credential) return null;
+  const baseUrl = credential.source === "file" ? credential.baseUrl! : resolveBaseUrl(env, opts);
+  return { baseUrl, credential };
+}
+
+export async function saveProfile(
+  token: string,
+  baseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+  profile?: string,
+): Promise<{ path: string; profile: string; baseUrl: string }> {
+  if (tokenKind(token) !== "connection") throw new ConfigError("refusing to save a token that is not lku_");
+  const normalizedUrl = normalizeBaseUrl(baseUrl, "baseUrl");
+  const store = await readCredentialStore(env);
+
+  let name: string;
+  if (profile !== undefined) {
+    name = validateFirmSlug(profile);
+  } else {
+    const existing = findProfileByOrigin(store, normalizedUrl);
+    if (existing) {
+      name = existing[0];
+    } else {
+      const candidate = profileNameFromBaseUrl(normalizedUrl);
+      name = store.profiles[candidate] && store.profiles[candidate]!.baseUrl !== normalizedUrl
+        ? new URL(normalizedUrl).host
+        : candidate;
+    }
+  }
+
+  store.profiles[name] = {
+    token: token.trim(),
+    baseUrl: normalizedUrl,
+    savedAt: new Date().toISOString(),
+  };
+  store.activeProfile = name;
+  const path = await writeCredentialStore(store, env);
+  return { path, profile: name, baseUrl: normalizedUrl };
+}
+
+export async function saveCredential(
+  token: string,
+  baseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+  profile?: string,
+): Promise<string> {
+  const saved = await saveProfile(token, baseUrl, env, profile);
+  return saved.path;
+}
+
+export async function listProfiles(env: NodeJS.ProcessEnv = process.env): Promise<ProfileSummary[]> {
+  const store = await readCredentialStore(env);
+  return Object.keys(store.profiles)
+    .sort()
+    .map((name) => {
+      const p = store.profiles[name]!;
+      return {
+        name,
+        baseUrl: p.baseUrl,
+        active: name === store.activeProfile,
+        ...(p.savedAt ? { savedAt: p.savedAt } : {}),
+      };
+    });
+}
+
+function resolveProfileKey(store: CredentialStore, selector: string): string | null {
+  const trimmed = selector.trim();
+  if (!trimmed) return null;
+  if (store.profiles[trimmed]) return trimmed;
+  if (FIRM_SLUG_RE.test(trimmed)) {
+    const bySlugOrigin = findProfileByOrigin(store, firmBaseUrl(trimmed));
+    if (bySlugOrigin) return bySlugOrigin[0];
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const origin = normalizeBaseUrl(trimmed, "URL");
+      const byOrigin = findProfileByOrigin(store, origin);
+      if (byOrigin) return byOrigin[0];
+    } catch {
+      // ignore invalid URL here; caller formats error
+    }
   }
   return null;
 }
 
-export async function saveCredential(token: string, baseUrl: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
-  if (tokenKind(token) !== "connection") throw new ConfigError("refusing to save a token that is not lku_");
-  const path = credentialsPath(env);
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, JSON.stringify({ token, baseUrl, savedAt: new Date().toISOString() }) + "\n", {
-    mode: 0o600,
-  });
-  return path;
+export async function useProfile(
+  selector: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ name: string; baseUrl: string }> {
+  const store = await readCredentialStore(env);
+  const names = Object.keys(store.profiles).sort();
+  if (names.length === 0) {
+    throw new ConfigError(`No saved firms. Run \`litco-mcp login --firm ${selector.trim() || "<slug>"}\` first.`);
+  }
+  const key = resolveProfileKey(store, selector);
+  if (!key) {
+    throw new ConfigError(`Unknown firm "${selector}". Saved firms: ${names.join(", ")}.`);
+  }
+  store.activeProfile = key;
+  await writeCredentialStore(store, env);
+  return { name: key, baseUrl: store.profiles[key]!.baseUrl };
+}
+
+export async function removeProfile(
+  selector?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ removed: string | null; baseUrl?: string; nextActive: string | null }> {
+  const store = await readCredentialStore(env);
+  if (!store.activeProfile) return { removed: null, nextActive: null };
+  const target = selector !== undefined ? resolveProfileKey(store, selector) : store.activeProfile;
+  if (!target) {
+    const names = Object.keys(store.profiles).sort();
+    throw new ConfigError(`Unknown firm "${selector}". Saved firms: ${names.join(", ")}.`);
+  }
+  const removed = store.profiles[target]!;
+  delete store.profiles[target];
+  const remaining = Object.keys(store.profiles).sort();
+  store.activeProfile = remaining.length === 0
+    ? null
+    : store.activeProfile === target
+      ? remaining[0]!
+      : store.activeProfile;
+  await writeCredentialStore(store, env);
+  return { removed: target, baseUrl: removed.baseUrl, nextActive: store.activeProfile };
 }
 
 export async function clearCredential(env: NodeJS.ProcessEnv = process.env): Promise<void> {
@@ -158,11 +505,23 @@ export interface RequestOptions {
 }
 
 export class LitcoClient {
+  readonly baseUrl: string;
+
   constructor(
-    readonly baseUrl: string,
+    baseUrl: string,
     private readonly credential: Credential,
     private readonly fetchImpl: typeof fetch = fetch,
-  ) {}
+  ) {
+    this.baseUrl = normalizeBaseUrl(baseUrl, "baseUrl");
+    if (credential.baseUrl !== undefined) {
+      const credOrigin = normalizeBaseUrl(credential.baseUrl, "Saved connection baseUrl");
+      if (credOrigin !== this.baseUrl) {
+        throw new ConfigError(
+          `Refusing to send a credential saved for ${credOrigin} to ${this.baseUrl}. Run \`litco-mcp login --url ${this.baseUrl}\`, or set LITCO_CONNECTION_TOKEN explicitly.`,
+        );
+      }
+    }
+  }
 
   get kind(): CredentialKind {
     return this.credential.kind;
@@ -171,6 +530,7 @@ export class LitcoClient {
   url(path: string, query?: RequestOptions["query"]): string {
     if (!path.startsWith("/api/")) throw new Error("path must start with /api/");
     const u = new URL(path, this.baseUrl);
+    if (u.origin !== this.baseUrl) throw new ConfigError("Request URL origin mismatch.");
     for (const [k, v] of Object.entries(query ?? {})) {
       if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, String(v));
     }

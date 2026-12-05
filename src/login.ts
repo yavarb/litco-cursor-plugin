@@ -7,7 +7,7 @@
 // 3. Poll until LitCo hands over the connection token (once), then save it
 //    to ~/.config/litco/connection.json (mode 0600).
 
-import { postForm, saveCredential } from "./client.js";
+import { normalizeBaseUrl, postForm, profileNameFromBaseUrl, saveProfile } from "./client.js";
 
 export const CLIENT_IDS = ["grokbot", "claude-code", "cursor", "chatgpt", "other"] as const;
 export type ClientId = (typeof CLIENT_IDS)[number];
@@ -19,13 +19,16 @@ export async function login(input: {
   clientId: ClientId;
   clientName: string;
   log: (line: string) => void;
+  profile?: string;
+  env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
   save?: (token: string) => Promise<string>;
-}): Promise<{ savedTo: string; scope: string; expiresIn: number }> {
+}): Promise<{ savedTo: string; scope: string; expiresIn: number; profile: string; baseUrl: string }> {
+  const baseUrl = normalizeBaseUrl(input.baseUrl, "baseUrl");
   const wait = input.sleepImpl ?? sleep;
   const start = await postForm(
-    input.baseUrl,
+    baseUrl,
     "/api/auth/agent/device/code",
     { client_id: input.clientId, client_name: input.clientName },
     input.fetchImpl,
@@ -47,14 +50,30 @@ export async function login(input: {
   while (Date.now() < expiresAt) {
     await wait(interval * 1000);
     const poll = await postForm(
-      input.baseUrl,
+      baseUrl,
       "/api/auth/agent/device/token",
       { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: deviceCode },
       input.fetchImpl,
     );
     if (poll.status === 200 && typeof poll.body.access_token === "string") {
-      const savedTo = await (input.save ?? ((t: string) => saveCredential(t, input.baseUrl)))(poll.body.access_token);
-      return { savedTo, scope: String(poll.body.scope ?? ""), expiresIn: Number(poll.body.expires_in ?? 0) };
+      if (input.save) {
+        const savedTo = await input.save(poll.body.access_token);
+        return {
+          savedTo,
+          scope: String(poll.body.scope ?? ""),
+          expiresIn: Number(poll.body.expires_in ?? 0),
+          profile: input.profile ?? profileNameFromBaseUrl(baseUrl),
+          baseUrl,
+        };
+      }
+      const saved = await saveProfile(poll.body.access_token, baseUrl, input.env, input.profile);
+      return {
+        savedTo: saved.path,
+        scope: String(poll.body.scope ?? ""),
+        expiresIn: Number(poll.body.expires_in ?? 0),
+        profile: saved.profile,
+        baseUrl: saved.baseUrl,
+      };
     }
     const err = String(poll.body.error ?? "");
     if (err === "authorization_pending") continue;

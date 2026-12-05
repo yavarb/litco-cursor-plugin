@@ -17,15 +17,18 @@ Pick one:
 
 1. **Sign in from the terminal (no copying):** run
    `node <plugin>/dist/litco-mcp.mjs login --client cursor` (or `--client claude-code`).
+   For a firm-specific address, add `--firm <slug>` (resolves to `https://<slug>.litco.ai`)
+   or `--url https://<your-firm>.litco.ai`.
    Open the link it prints, check the code, choose products and matters, and approve.
-   The token is saved to `~/.config/litco/connection.json` (readable only by you).
+   The token and firm address are saved to `~/.config/litco/connection.json` (readable only by you).
+   Switch between saved firms with `litco-mcp firms` and `litco-mcp use <firm>`.
 2. **Paste a token:** in LitCo open **Settings → Connections**, create a
    connection, and put the token in your environment as
    `LITCO_CONNECTION_TOKEN=lku_…`.
 3. **LitCo Research only, firm key:** `LITCO_API_KEY=lkf_…` from your Firm admin
    reaches case-law research and nothing else.
 
-Set `LITCO_API_BASE_URL` if your firm's LitCo address is not `https://app.litco.ai`.
+Set `LITCO_API_BASE_URL` (or pass `--firm` / `--url`) when using an environment token against a firm address other than `https://app.litco.ai`.
 
 ## Check
 

@@ -1303,21 +1303,21 @@ var require_errors = __commonJS({
     function extendErrors({ gen, keyword, schemaValue, data, errsCount, it }) {
       if (errsCount === void 0)
         throw new Error("ajv implementation error");
-      const err2 = gen.name("err");
+      const err = gen.name("err");
       gen.forRange("i", errsCount, names_1.default.errors, (i) => {
-        gen.const(err2, (0, codegen_1._)`${names_1.default.vErrors}[${i}]`);
-        gen.if((0, codegen_1._)`${err2}.instancePath === undefined`, () => gen.assign((0, codegen_1._)`${err2}.instancePath`, (0, codegen_1.strConcat)(names_1.default.instancePath, it.errorPath)));
-        gen.assign((0, codegen_1._)`${err2}.schemaPath`, (0, codegen_1.str)`${it.errSchemaPath}/${keyword}`);
+        gen.const(err, (0, codegen_1._)`${names_1.default.vErrors}[${i}]`);
+        gen.if((0, codegen_1._)`${err}.instancePath === undefined`, () => gen.assign((0, codegen_1._)`${err}.instancePath`, (0, codegen_1.strConcat)(names_1.default.instancePath, it.errorPath)));
+        gen.assign((0, codegen_1._)`${err}.schemaPath`, (0, codegen_1.str)`${it.errSchemaPath}/${keyword}`);
         if (it.opts.verbose) {
-          gen.assign((0, codegen_1._)`${err2}.schema`, schemaValue);
-          gen.assign((0, codegen_1._)`${err2}.data`, data);
+          gen.assign((0, codegen_1._)`${err}.schema`, schemaValue);
+          gen.assign((0, codegen_1._)`${err}.data`, data);
         }
       });
     }
     exports.extendErrors = extendErrors;
     function addError(gen, errObj) {
-      const err2 = gen.const("err", errObj);
-      gen.if((0, codegen_1._)`${names_1.default.vErrors} === null`, () => gen.assign(names_1.default.vErrors, (0, codegen_1._)`[${err2}]`), (0, codegen_1._)`${names_1.default.vErrors}.push(${err2})`);
+      const err = gen.const("err", errObj);
+      gen.if((0, codegen_1._)`${names_1.default.vErrors} === null`, () => gen.assign(names_1.default.vErrors, (0, codegen_1._)`[${err}]`), (0, codegen_1._)`${names_1.default.vErrors}.push(${err})`);
       gen.code((0, codegen_1._)`${names_1.default.errors}++`);
     }
     function returnErrors(it, errs) {
@@ -7204,11 +7204,12 @@ var require_dist = __commonJS({
 import { hostname as hostname2 } from "node:os";
 
 // src/client.ts
-import { readFile, mkdir, writeFile, rm } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 var DEFAULT_BASE_URL = "https://app.litco.ai";
 var USER_AGENT = "litco-agent-connector/0.1.0";
+var FIRM_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 var TOKEN_RE = /^(lku|lkf)_[A-Za-z0-9_-]{43}$/;
 function credentialsPath(env = process.env) {
   const base = env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config");
@@ -7225,25 +7226,140 @@ var ConfigError = class extends Error {
     this.name = "ConfigError";
   }
 };
-function resolveBaseUrl(env = process.env) {
-  const raw = envValue(env.LITCO_API_BASE_URL) ?? DEFAULT_BASE_URL;
+function validateFirmSlug(slug) {
+  const trimmed = slug.trim();
+  if (!FIRM_SLUG_RE.test(trimmed)) {
+    throw new ConfigError(
+      "Firm slug must be 1\u201363 lowercase letters, digits, or hyphens, starting with a letter or digit."
+    );
+  }
+  return trimmed;
+}
+function firmBaseUrl(slug) {
+  return `https://${validateFirmSlug(slug)}.litco.ai`;
+}
+function normalizeBaseUrl(raw, label = "LITCO_API_BASE_URL") {
   let url;
   try {
-    url = new URL(raw);
+    url = new URL(raw.trim());
   } catch {
-    throw new ConfigError("LITCO_API_BASE_URL is not a valid URL.");
+    throw new ConfigError(`${label} is not a valid URL.`);
   }
-  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1";
+  if (url.username || url.password) {
+    throw new ConfigError(`${label} must not include credentials.`);
+  }
+  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1" || url.hostname === "[::1]";
   if (url.protocol !== "https:" && !(local && url.protocol === "http:")) {
-    throw new ConfigError("LITCO_API_BASE_URL must use https (http is allowed only for localhost).");
+    throw new ConfigError(`${label} must use https (http is allowed only for localhost).`);
   }
   return url.origin;
+}
+function profileNameFromBaseUrl(baseUrl) {
+  const url = new URL(normalizeBaseUrl(baseUrl, "baseUrl"));
+  const host = url.hostname.toLowerCase();
+  const portSuffix = url.port ? `:${url.port}` : "";
+  if (!portSuffix) {
+    const match = host.match(/^([a-z0-9][a-z0-9-]{0,62})\.(?:inst\.)?litco\.ai$/);
+    if (match) return match[1];
+  }
+  return `${host}${portSuffix}`;
+}
+function resolveBaseUrl(env = process.env, opts = {}) {
+  if (opts.firm !== void 0 && opts.baseUrl !== void 0) {
+    throw new ConfigError("Pass either --firm or --url, not both.");
+  }
+  if (opts.baseUrl !== void 0) return normalizeBaseUrl(opts.baseUrl, "--url");
+  if (opts.firm !== void 0) return firmBaseUrl(opts.firm);
+  const fromEnv = envValue(env.LITCO_API_BASE_URL);
+  if (fromEnv) return normalizeBaseUrl(fromEnv, "LITCO_API_BASE_URL");
+  if (opts.fallback !== void 0) return normalizeBaseUrl(opts.fallback, "baseUrl");
+  return DEFAULT_BASE_URL;
 }
 function envValue(v) {
   const t = v?.trim();
   return t && !/^\$\{[A-Za-z0-9_]+\}$/.test(t) ? t : void 0;
 }
-async function resolveCredential(env = process.env) {
+function parseStoredProfile(entry, fallbackUrl = DEFAULT_BASE_URL) {
+  if (!entry || typeof entry !== "object") return null;
+  const raw = entry;
+  if (typeof raw.token !== "string" || tokenKind(raw.token) !== "connection") return null;
+  const rawUrl = typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? raw.baseUrl : fallbackUrl;
+  const baseUrl = normalizeBaseUrl(rawUrl, "Saved connection baseUrl");
+  const savedAt = typeof raw.savedAt === "string" ? raw.savedAt : void 0;
+  return savedAt ? { token: raw.token.trim(), baseUrl, savedAt } : { token: raw.token.trim(), baseUrl };
+}
+async function readCredentialStore(env = process.env) {
+  let text;
+  try {
+    text = await readFile(credentialsPath(env), "utf8");
+  } catch {
+    return { activeProfile: null, profiles: {} };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { activeProfile: null, profiles: {} };
+  }
+  if (!parsed || typeof parsed !== "object") return { activeProfile: null, profiles: {} };
+  const raw = parsed;
+  const profiles = /* @__PURE__ */ Object.create(null);
+  if (raw.profiles && typeof raw.profiles === "object" && !Array.isArray(raw.profiles)) {
+    for (const [name, entry] of Object.entries(raw.profiles)) {
+      if (!name.trim() || name === "__proto__" || name === "constructor" || name === "prototype") continue;
+      const profile = parseStoredProfile(entry);
+      if (profile) profiles[name] = profile;
+    }
+  }
+  if (Object.keys(profiles).length === 0) {
+    const legacy = parseStoredProfile(raw);
+    if (legacy) {
+      const name = profileNameFromBaseUrl(legacy.baseUrl);
+      profiles[name] = legacy;
+      return { activeProfile: name, profiles };
+    }
+    return { activeProfile: null, profiles: {} };
+  }
+  const active = typeof raw.activeProfile === "string" && profiles[raw.activeProfile] ? raw.activeProfile : Object.keys(profiles)[0];
+  return { activeProfile: active, profiles };
+}
+async function writeCredentialStore(store, env = process.env) {
+  const path = credentialsPath(env);
+  const names = Object.keys(store.profiles);
+  if (names.length === 0) {
+    await rm(path, { force: true });
+    return path;
+  }
+  const activeName = store.activeProfile && store.profiles[store.activeProfile] ? store.activeProfile : names[0];
+  const active = store.profiles[activeName];
+  const payload = {
+    token: active.token,
+    baseUrl: active.baseUrl,
+    ...active.savedAt ? { savedAt: active.savedAt } : {},
+    activeProfile: activeName,
+    profiles: store.profiles
+  };
+  await mkdir(dirname(path), { recursive: true, mode: 448 });
+  await writeFile(path, JSON.stringify(payload, null, 2) + "\n", { mode: 384 });
+  await chmod(path, 384);
+  return path;
+}
+function findProfileByOrigin(store, origin) {
+  if (store.activeProfile) {
+    const active = store.profiles[store.activeProfile];
+    if (active && active.baseUrl === origin) return [store.activeProfile, active];
+  }
+  for (const [name, profile] of Object.entries(store.profiles)) {
+    if (profile.baseUrl === origin) return [name, profile];
+  }
+  return null;
+}
+async function resolveCredential(env = process.env, opts = {}) {
+  if (opts.firm !== void 0 && opts.baseUrl !== void 0) {
+    throw new ConfigError("Pass either --firm or --url, not both.");
+  }
+  const validatedFirm = opts.firm !== void 0 ? validateFirmSlug(opts.firm) : void 0;
+  const validatedUrl = opts.baseUrl !== void 0 ? normalizeBaseUrl(opts.baseUrl, "--url") : void 0;
   const conn = envValue(env.LITCO_CONNECTION_TOKEN);
   if (conn) {
     if (tokenKind(conn) !== "connection") {
@@ -7258,23 +7374,142 @@ async function resolveCredential(env = process.env) {
     }
     return { kind: "firm_key", token: key, source: "env:LITCO_API_KEY" };
   }
-  try {
-    const raw = JSON.parse(await readFile(credentialsPath(env), "utf8"));
-    if (typeof raw.token === "string" && tokenKind(raw.token) === "connection") {
-      return { kind: "connection", token: raw.token, source: "file" };
+  const envBaseUrl = envValue(env.LITCO_API_BASE_URL);
+  const validatedEnvUrl = envBaseUrl !== void 0 ? normalizeBaseUrl(envBaseUrl, "LITCO_API_BASE_URL") : void 0;
+  const store = await readCredentialStore(env);
+  if (!store.activeProfile) return null;
+  if (validatedFirm !== void 0) {
+    const expectedOrigin = firmBaseUrl(validatedFirm);
+    const direct = store.profiles[validatedFirm];
+    if (direct) {
+      return {
+        kind: "connection",
+        token: direct.token,
+        source: "file",
+        baseUrl: direct.baseUrl,
+        profile: validatedFirm
+      };
     }
-  } catch {
+    const byOrigin = findProfileByOrigin(store, expectedOrigin);
+    if (byOrigin) {
+      const [name, profile] = byOrigin;
+      return { kind: "connection", token: profile.token, source: "file", baseUrl: profile.baseUrl, profile: name };
+    }
+    const active2 = store.profiles[store.activeProfile];
+    throw new ConfigError(
+      `No saved connection for firm "${validatedFirm}" (${expectedOrigin}); refusing to send the credential saved for ${active2.baseUrl}. Run \`litco-mcp login --firm ${validatedFirm}\`.`
+    );
+  }
+  const requestedOrigin = validatedUrl ?? validatedEnvUrl;
+  if (requestedOrigin !== void 0) {
+    const matched = findProfileByOrigin(store, requestedOrigin);
+    if (matched) {
+      const [name, profile] = matched;
+      return { kind: "connection", token: profile.token, source: "file", baseUrl: profile.baseUrl, profile: name };
+    }
+    const active2 = store.profiles[store.activeProfile];
+    throw new ConfigError(
+      `Refusing to send a credential saved for ${active2.baseUrl} to ${requestedOrigin}. Run \`litco-mcp login --url ${requestedOrigin}\`, or set LITCO_CONNECTION_TOKEN explicitly.`
+    );
+  }
+  const active = store.profiles[store.activeProfile];
+  return {
+    kind: "connection",
+    token: active.token,
+    source: "file",
+    baseUrl: active.baseUrl,
+    profile: store.activeProfile
+  };
+}
+async function resolveConnection(env = process.env, opts = {}) {
+  const credential = await resolveCredential(env, opts);
+  if (!credential) return null;
+  const baseUrl = credential.source === "file" ? credential.baseUrl : resolveBaseUrl(env, opts);
+  return { baseUrl, credential };
+}
+async function saveProfile(token, baseUrl, env = process.env, profile) {
+  if (tokenKind(token) !== "connection") throw new ConfigError("refusing to save a token that is not lku_");
+  const normalizedUrl = normalizeBaseUrl(baseUrl, "baseUrl");
+  const store = await readCredentialStore(env);
+  let name;
+  if (profile !== void 0) {
+    name = validateFirmSlug(profile);
+  } else {
+    const existing = findProfileByOrigin(store, normalizedUrl);
+    if (existing) {
+      name = existing[0];
+    } else {
+      const candidate = profileNameFromBaseUrl(normalizedUrl);
+      name = store.profiles[candidate] && store.profiles[candidate].baseUrl !== normalizedUrl ? new URL(normalizedUrl).host : candidate;
+    }
+  }
+  store.profiles[name] = {
+    token: token.trim(),
+    baseUrl: normalizedUrl,
+    savedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  store.activeProfile = name;
+  const path = await writeCredentialStore(store, env);
+  return { path, profile: name, baseUrl: normalizedUrl };
+}
+async function listProfiles(env = process.env) {
+  const store = await readCredentialStore(env);
+  return Object.keys(store.profiles).sort().map((name) => {
+    const p = store.profiles[name];
+    return {
+      name,
+      baseUrl: p.baseUrl,
+      active: name === store.activeProfile,
+      ...p.savedAt ? { savedAt: p.savedAt } : {}
+    };
+  });
+}
+function resolveProfileKey(store, selector) {
+  const trimmed = selector.trim();
+  if (!trimmed) return null;
+  if (store.profiles[trimmed]) return trimmed;
+  if (FIRM_SLUG_RE.test(trimmed)) {
+    const bySlugOrigin = findProfileByOrigin(store, firmBaseUrl(trimmed));
+    if (bySlugOrigin) return bySlugOrigin[0];
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const origin = normalizeBaseUrl(trimmed, "URL");
+      const byOrigin = findProfileByOrigin(store, origin);
+      if (byOrigin) return byOrigin[0];
+    } catch {
+    }
   }
   return null;
 }
-async function saveCredential(token, baseUrl, env = process.env) {
-  if (tokenKind(token) !== "connection") throw new ConfigError("refusing to save a token that is not lku_");
-  const path = credentialsPath(env);
-  await mkdir(dirname(path), { recursive: true, mode: 448 });
-  await writeFile(path, JSON.stringify({ token, baseUrl, savedAt: (/* @__PURE__ */ new Date()).toISOString() }) + "\n", {
-    mode: 384
-  });
-  return path;
+async function useProfile(selector, env = process.env) {
+  const store = await readCredentialStore(env);
+  const names = Object.keys(store.profiles).sort();
+  if (names.length === 0) {
+    throw new ConfigError(`No saved firms. Run \`litco-mcp login --firm ${selector.trim() || "<slug>"}\` first.`);
+  }
+  const key = resolveProfileKey(store, selector);
+  if (!key) {
+    throw new ConfigError(`Unknown firm "${selector}". Saved firms: ${names.join(", ")}.`);
+  }
+  store.activeProfile = key;
+  await writeCredentialStore(store, env);
+  return { name: key, baseUrl: store.profiles[key].baseUrl };
+}
+async function removeProfile(selector, env = process.env) {
+  const store = await readCredentialStore(env);
+  if (!store.activeProfile) return { removed: null, nextActive: null };
+  const target = selector !== void 0 ? resolveProfileKey(store, selector) : store.activeProfile;
+  if (!target) {
+    const names = Object.keys(store.profiles).sort();
+    throw new ConfigError(`Unknown firm "${selector}". Saved firms: ${names.join(", ")}.`);
+  }
+  const removed = store.profiles[target];
+  delete store.profiles[target];
+  const remaining = Object.keys(store.profiles).sort();
+  store.activeProfile = remaining.length === 0 ? null : store.activeProfile === target ? remaining[0] : store.activeProfile;
+  await writeCredentialStore(store, env);
+  return { removed: target, baseUrl: removed.baseUrl, nextActive: store.activeProfile };
 }
 async function clearCredential(env = process.env) {
   await rm(credentialsPath(env), { force: true });
@@ -7308,19 +7543,28 @@ function explainStatus(status, code, detail = "", message = "") {
 }
 var LitcoClient = class {
   constructor(baseUrl, credential, fetchImpl = fetch) {
-    this.baseUrl = baseUrl;
     this.credential = credential;
     this.fetchImpl = fetchImpl;
+    this.baseUrl = normalizeBaseUrl(baseUrl, "baseUrl");
+    if (credential.baseUrl !== void 0) {
+      const credOrigin = normalizeBaseUrl(credential.baseUrl, "Saved connection baseUrl");
+      if (credOrigin !== this.baseUrl) {
+        throw new ConfigError(
+          `Refusing to send a credential saved for ${credOrigin} to ${this.baseUrl}. Run \`litco-mcp login --url ${this.baseUrl}\`, or set LITCO_CONNECTION_TOKEN explicitly.`
+        );
+      }
+    }
   }
-  baseUrl;
   credential;
   fetchImpl;
+  baseUrl;
   get kind() {
     return this.credential.kind;
   }
   url(path, query) {
     if (!path.startsWith("/api/")) throw new Error("path must start with /api/");
     const u = new URL(path, this.baseUrl);
+    if (u.origin !== this.baseUrl) throw new ConfigError("Request URL origin mismatch.");
     for (const [k, v] of Object.entries(query ?? {})) {
       if (v !== void 0 && v !== null && v !== "") u.searchParams.set(k, String(v));
     }
@@ -7380,9 +7624,10 @@ async function postForm(baseUrl, path, params, fetchImpl = fetch) {
 var CLIENT_IDS = ["grokbot", "claude-code", "cursor", "chatgpt", "other"];
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function login(input) {
+  const baseUrl = normalizeBaseUrl(input.baseUrl, "baseUrl");
   const wait = input.sleepImpl ?? sleep;
   const start = await postForm(
-    input.baseUrl,
+    baseUrl,
     "/api/auth/agent/device/code",
     { client_id: input.clientId, client_name: input.clientName },
     input.fetchImpl
@@ -7401,24 +7646,40 @@ async function login(input) {
   while (Date.now() < expiresAt) {
     await wait(interval * 1e3);
     const poll = await postForm(
-      input.baseUrl,
+      baseUrl,
       "/api/auth/agent/device/token",
       { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: deviceCode },
       input.fetchImpl
     );
     if (poll.status === 200 && typeof poll.body.access_token === "string") {
-      const savedTo = await (input.save ?? ((t) => saveCredential(t, input.baseUrl)))(poll.body.access_token);
-      return { savedTo, scope: String(poll.body.scope ?? ""), expiresIn: Number(poll.body.expires_in ?? 0) };
+      if (input.save) {
+        const savedTo = await input.save(poll.body.access_token);
+        return {
+          savedTo,
+          scope: String(poll.body.scope ?? ""),
+          expiresIn: Number(poll.body.expires_in ?? 0),
+          profile: input.profile ?? profileNameFromBaseUrl(baseUrl),
+          baseUrl
+        };
+      }
+      const saved = await saveProfile(poll.body.access_token, baseUrl, input.env, input.profile);
+      return {
+        savedTo: saved.path,
+        scope: String(poll.body.scope ?? ""),
+        expiresIn: Number(poll.body.expires_in ?? 0),
+        profile: saved.profile,
+        baseUrl: saved.baseUrl
+      };
     }
-    const err2 = String(poll.body.error ?? "");
-    if (err2 === "authorization_pending") continue;
-    if (err2 === "slow_down") {
+    const err = String(poll.body.error ?? "");
+    if (err === "authorization_pending") continue;
+    if (err === "slow_down") {
       interval = Number(poll.body.interval ?? interval + 5);
       continue;
     }
-    if (err2 === "access_denied") throw new Error("The connection was refused (or your firm's policy doesn't allow it).");
-    if (err2 === "expired_token") break;
-    throw new Error(`Sign-in failed (${err2 || poll.status}).`);
+    if (err === "access_denied") throw new Error("The connection was refused (or your firm's policy doesn't allow it).");
+    if (err === "expired_token") break;
+    throw new Error(`Sign-in failed (${err || poll.status}).`);
   }
   throw new Error("The code expired before it was approved. Run `litco-mcp login` again.");
 }
@@ -8165,8 +8426,8 @@ var ZodType = class {
         } : {
           issues: ctx.common.issues
         };
-      } catch (err2) {
-        if (err2?.message?.toLowerCase()?.includes("encountered")) {
+      } catch (err) {
+        if (err?.message?.toLowerCase()?.includes("encountered")) {
           this["~standard"].async = true;
         }
         ctx.common = {
@@ -21673,15 +21934,15 @@ function ok(data) {
   }
   return { content: [{ type: "text", text }] };
 }
-function fail(err2) {
-  const msg = err2 instanceof ApiError ? err2.message : err2 instanceof Error ? err2.message : String(err2);
+function fail(err) {
+  const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
   return { content: [{ type: "text", text: msg }], isError: true };
 }
 async function run(fn) {
   try {
     return ok(await fn());
-  } catch (err2) {
-    return fail(err2);
+  } catch (err) {
+    return fail(err);
   }
 }
 var id = (what) => external_exports.string().min(1).max(128).describe(what);
@@ -22052,45 +22313,111 @@ async function serve(client, opts) {
 }
 
 // src/cli.ts
-var err = (line) => process.stderr.write(line + "\n");
+var stderrLog = (line) => process.stderr.write(line + "\n");
 function flag(args, name) {
-  const i = args.indexOf(name);
-  return i >= 0 ? args[i + 1] : void 0;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === name) {
+      const next = args[i + 1];
+      if (next === void 0 || next.startsWith("--")) {
+        throw new ConfigError(`${name} requires a value.`);
+      }
+      return next;
+    }
+    if (arg.startsWith(`${name}=`)) {
+      const value = arg.slice(name.length + 1);
+      if (!value) throw new ConfigError(`${name} requires a value.`);
+      return value;
+    }
+  }
+  return void 0;
 }
-async function main(argv = process.argv.slice(2)) {
+async function main(argv = process.argv.slice(2), opts = {}) {
+  const env = opts.env ?? process.env;
+  const log = opts.log ?? stderrLog;
   const [cmd = "serve", ...rest] = argv[0]?.startsWith("--") ? ["serve", ...argv] : argv;
   try {
-    const baseUrl = resolveBaseUrl();
     if (cmd === "login") {
+      const firm2 = flag(rest, "--firm");
+      const url2 = flag(rest, "--url");
+      const baseUrl = resolveBaseUrl(env, { firm: firm2, baseUrl: url2 });
+      const profile = firm2 !== void 0 ? validateFirmSlug(firm2) : void 0;
       const client2 = flag(rest, "--client") ?? "other";
       if (!CLIENT_IDS.includes(client2)) throw new ConfigError(`--client must be one of ${CLIENT_IDS.join(", ")}`);
       const name = flag(rest, "--name") ?? `${client2} on ${hostname2()}`;
-      const r = await login({ baseUrl, clientId: client2, clientName: name, log: err });
-      err(`Connected (${r.scope}). Token saved to ${r.savedTo}.`);
+      const r = await login({
+        baseUrl,
+        clientId: client2,
+        clientName: name,
+        profile,
+        env,
+        log,
+        fetchImpl: opts.fetchImpl,
+        sleepImpl: opts.sleepImpl
+      });
+      const scopePart = r.scope ? ` (${r.scope})` : "";
+      log(`Connected to ${r.baseUrl} as "${r.profile}"${scopePart}. Token saved to ${r.savedTo}.`);
+      return 0;
+    }
+    if (cmd === "firms") {
+      const profiles = await listProfiles(env);
+      if (profiles.length === 0) {
+        log("No saved firms. Run `litco-mcp login --firm <slug>` or `litco-mcp login --url <https://...>`.");
+        return 0;
+      }
+      for (const p of profiles) {
+        log(`${p.active ? "*" : " "} ${p.name}  ${p.baseUrl}`);
+      }
+      return 0;
+    }
+    if (cmd === "use") {
+      const target = rest[0];
+      if (!target || target.startsWith("--")) throw new ConfigError("Usage: litco-mcp use <firm>");
+      const switched = await useProfile(target, env);
+      log(`Switched active firm to "${switched.name}" (${switched.baseUrl}).`);
       return 0;
     }
     if (cmd === "logout") {
-      await clearCredential();
-      err("Forgot the saved token. Revoke the connection in LitCo \u2192 Settings \u2192 Connections to stop it everywhere.");
+      if (rest.includes("--all")) {
+        await clearCredential(env);
+        log("Forgot all saved tokens. Revoke the connections in LitCo \u2192 Settings \u2192 Connections to stop them everywhere.");
+        return 0;
+      }
+      const firm2 = flag(rest, "--firm") ?? (rest[0] && !rest[0].startsWith("--") ? rest[0] : void 0);
+      const removed = await removeProfile(firm2, env);
+      if (!removed.removed) {
+        log("No saved token to forget.");
+      } else if (removed.nextActive) {
+        log(
+          `Forgot the saved token for "${removed.removed}" (${removed.baseUrl}). Active firm is now "${removed.nextActive}". Revoke the connection in LitCo \u2192 Settings \u2192 Connections to stop it everywhere.`
+        );
+      } else {
+        log("Forgot the saved token. Revoke the connection in LitCo \u2192 Settings \u2192 Connections to stop it everywhere.");
+      }
       return 0;
     }
-    const credential = await resolveCredential();
-    if (!credential) {
+    if (cmd !== "whoami" && cmd !== "serve") {
+      throw new ConfigError(`Unknown command: ${cmd}`);
+    }
+    const firm = flag(rest, "--firm");
+    const url = flag(rest, "--url");
+    const conn = await resolveConnection(env, { firm, baseUrl: url });
+    if (!conn) {
+      const hint = firm ? `litco-mcp login --firm ${firm}` : url ? `litco-mcp login --url ${url}` : "litco-mcp login";
       throw new ConfigError(
-        "No LitCo credential. Set LITCO_CONNECTION_TOKEN (from LitCo \u2192 Settings \u2192 Connections) or run `litco-mcp login`."
+        `No LitCo credential. Set LITCO_CONNECTION_TOKEN (from LitCo \u2192 Settings \u2192 Connections) or run \`${hint}\`.`
       );
     }
-    const client = new LitcoClient(baseUrl, credential);
+    const client = new LitcoClient(conn.baseUrl, conn.credential, opts.fetchImpl);
     if (cmd === "whoami") {
-      err(JSON.stringify(await client.request("/api/me"), null, 2));
+      log(JSON.stringify(await client.request("/api/me"), null, 2));
       return 0;
     }
-    if (cmd !== "serve") throw new ConfigError(`Unknown command: ${cmd}`);
-    const readOnly = process.env.LITCO_READ_ONLY === "1" || rest.includes("--read-only");
-    await serve(client, { readOnly });
+    const readOnly = env.LITCO_READ_ONLY === "1" || rest.includes("--read-only");
+    await (opts.serveImpl ?? serve)(client, { readOnly });
     return -1;
   } catch (e) {
-    err(e instanceof Error ? e.message : String(e));
+    log(e instanceof Error ? e.message : String(e));
     return 1;
   }
 }

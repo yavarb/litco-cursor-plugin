@@ -18,7 +18,8 @@ import { basename } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { ApiError, LitcoClient } from "./client.js";
+import { runCiteCheck, runResearchCitator, runResearchSearch } from "./cite-check.js";
+import { ApiError, LitcoClient, ResearchApiClient } from "./client.js";
 
 type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
 
@@ -58,10 +59,16 @@ export interface ToolSpec {
   write: boolean;
 }
 
+export interface RegisterToolsOptions {
+  readOnly: boolean;
+  researchApi?: ResearchApiClient;
+}
+
 /** Register the tools for this credential. Returns what was registered. */
-export function registerTools(server: McpServer, client: LitcoClient, opts: { readOnly: boolean }): ToolSpec[] {
+export function registerTools(server: McpServer, client: LitcoClient, opts: RegisterToolsOptions): ToolSpec[] {
   const registered: ToolSpec[] = [];
   const connection = client.kind === "connection";
+  const researchOpts = opts.researchApi ? { researchApi: opts.researchApi } : {};
 
   function tool<S extends z.ZodRawShape>(
     spec: ToolSpec,
@@ -462,10 +469,83 @@ export function registerTools(server: McpServer, client: LitcoClient, opts: { re
     ({ cite }) => client.request("/api/litlex/statute", { query: { cite } }),
   );
 
+  // ── First-class LitCo Research & Deterministic Cite-Check ────────────────
+  tool(
+    { name: "litco_research_search", product: "litlex", write: false },
+    "Search LitCo's verified legal research corpus: federal and state court opinions, U.S. Code statutes, and CFR regulations. Defaults to case-law search (hybrid or boolean terms-and-connectors with court, jurisdiction level, date, judge, reporter, and treatment filters), or set scope='statute' (or pass a USC/CFR citation) for direct statutory and regulatory text lookup.",
+    {
+      q: z.string().min(3).max(500).describe("Search query (natural language or terms-and-connectors), or USC/CFR citation when scope='statute'"),
+      scope: z.enum(["cases", "statute"]).optional().describe("Search target: 'cases' (federal/state opinions) or 'statute' (USC/CFR lookup); auto-detects USC/CFR cites when omitted"),
+      mode: z.enum(["hybrid", "boolean"]).optional().describe("Case-law search lane: hybrid (default) or boolean (terms-and-connectors)"),
+      topK: z.number().int().min(1).max(25).optional().describe("Max hits to return (1–25)"),
+      offset: z.number().int().min(0).max(500).optional().describe("Pagination offset"),
+      sort: z.enum(["relevance", "date_desc", "date_asc", "court_rank"]).optional().describe("Result ordering"),
+      groupBy: z.enum(["opinion", "paragraph"]).optional().describe("One hit per opinion (default) or per matched paragraph"),
+      court: z.string().max(200).optional().describe("Court id(s), comma-separated (e.g. 'scotus,ca9')"),
+      level: z.string().max(120).optional().describe("Court level filter (e.g. 'federal_supreme,federal_appellate')"),
+      after: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Decided on or after YYYY-MM-DD"),
+      before: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Decided on or before YYYY-MM-DD"),
+      judge: z.string().max(120).optional().describe("Authoring judge name"),
+      reporter: z.string().max(60).optional().describe("Reporter series filter (e.g. 'U.S.', 'F.3d')"),
+      treatment: z.enum(["any", "clean", "negative", "overruled"]).optional().describe("Filter by subsequent citator treatment"),
+      reported: z.enum(["reported", "unreported"]).optional().describe("Filter by published vs unpublished opinions"),
+      within: z.string().max(300).optional().describe("Search-within-results terms (comma-separated)"),
+    },
+    (args) => runResearchSearch(client, args, researchOpts),
+  );
+
+  tool(
+    { name: "litco_research_citator", product: "litlex", write: false },
+    "Look up subsequent appellate history, good-law treatment status, and citing decisions for an opinion. Pass either opinionId or a reporter cite (e.g. '550 U.S. 544'); when given cite, resolves the opinion first. Set includeAuthorities=true to also return the opinion's table of cited authorities.",
+    {
+      opinionId: z.string().min(1).max(128).optional().describe("Opinion id (UUID or short id)"),
+      cite: z.string().min(3).max(200).optional().describe("Case citation to resolve and Shepardize (e.g. '550 U.S. 544')"),
+      treatment: z.string().max(64).optional().describe("Filter citing opinions by treatment (e.g. 'negative', 'overruled', 'distinguished', 'followed')"),
+      limit: z.number().int().min(1).max(20).optional().describe("Max citing decisions to return (1–20)"),
+      includeAuthorities: z.boolean().optional().describe("When true, also return the opinion's table of cited authorities"),
+    },
+    (args) => runResearchCitator(client, args, researchOpts),
+  );
+
+  const citeCheckItemShape = z.object({
+    kind: z.enum(["case", "statute", "bates"]).optional().describe("Target type: 'case' (reporter text), 'statute' (USC/CFR), or 'bates' (matter evidence document). Inferred automatically when omitted."),
+    cite: z.string().min(1).max(200).optional().describe("Case or statute/CFR citation (e.g. '550 U.S. 544' or '17 U.S.C. § 107')"),
+    opinionId: z.string().min(1).max(128).optional().describe("LitCo opinion id (avoids resolving cite)"),
+    quote: z.string().min(1).max(2000).optional().describe("Claimed verbatim quotation to verify against reporter, statute, or matter document text"),
+    paragraphNumber: z.number().int().min(1).optional().describe("Claimed paragraph pincite in an opinion"),
+    pincite: z.union([z.string().max(64), z.number().int().min(1)]).optional().describe("Claimed page or paragraph pincite"),
+    matterId: z.string().min(1).max(128).optional().describe("Matter id (required when verifying a Bates number without documentId)"),
+    bates: z.string().min(1).max(100).optional().describe("Matter Bates number to verify (e.g. 'ACME-000123')"),
+    documentId: z.string().min(1).max(128).optional().describe("Matter document id (alternative to matterId + bates)"),
+    checkTreatment: z.boolean().optional().describe("Check subsequent good-law citator treatment for case citations (default true)"),
+  });
+
+  tool(
+    { name: "litco_cite_check", product: "litlex", write: false },
+    "Deterministic quote, pincite, and good-law treatment verifier across BOTH LitCo's verified case-law/statute corpus AND your matter's Bates-numbered discovery documents. Returns structured pass/warning/fail/unchecked results per citation with exact verified status, word-level quote diffs, pincite accuracy, and citator treatment. Check a single citation directly, pass a mixed batch in `citations` (up to 25 case/statute/Bates items), or pass `briefText` / `briefDocumentId` for full-brief checking.",
+    {
+      kind: z.enum(["case", "statute", "bates"]).optional().describe("Target type for single-citation check (inferred automatically when omitted)"),
+      cite: z.string().min(1).max(200).optional().describe("Single case or statute/CFR citation to verify"),
+      opinionId: z.string().min(1).max(128).optional().describe("Opinion id for single-citation check"),
+      quote: z.string().min(1).max(2000).optional().describe("Claimed quotation for single-citation check"),
+      paragraphNumber: z.number().int().min(1).optional().describe("Claimed paragraph pincite for single-citation check"),
+      pincite: z.union([z.string().max(64), z.number().int().min(1)]).optional().describe("Claimed page or paragraph pincite"),
+      matterId: z.string().min(1).max(128).optional().describe("Matter id (for Bates lookup or matter-scoped brief checks)"),
+      bates: z.string().min(1).max(100).optional().describe("Single matter Bates number to verify"),
+      documentId: z.string().min(1).max(128).optional().describe("Single matter document id to verify"),
+      checkTreatment: z.boolean().optional().describe("Check subsequent good-law treatment for case citations (default true)"),
+      citations: z.array(citeCheckItemShape).min(1).max(25).optional().describe("Batch of 1–25 case, statute/CFR, and/or matter Bates citations to verify in one call"),
+      briefText: z.string().min(1).max(500_000).optional().describe("Full brief or memo text to run deterministic brief cite-check against"),
+      briefDocumentId: z.string().min(1).max(128).optional().describe("Matter document id of a brief to cite-check (requires matterId)"),
+      briefName: z.string().max(200).optional().describe("Optional label for the brief report"),
+    },
+    (args) => runCiteCheck(client, args, researchOpts),
+  );
+
   return registered;
 }
 
-export async function serve(client: LitcoClient, opts: { readOnly: boolean }): Promise<void> {
+export async function serve(client: LitcoClient, opts: RegisterToolsOptions): Promise<void> {
   const server = new McpServer({ name: "litco", version: "0.1.0" });
   registerTools(server, client, opts);
   await server.connect(new StdioServerTransport());

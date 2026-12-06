@@ -4634,8 +4634,8 @@ var require_core = __commonJS({
         for (const jsonPointer of keywordsJsonPointers) {
           const segments = jsonPointer.split("/").slice(1);
           let keywords = metaSchema;
-          for (const seg2 of segments)
-            keywords = keywords[seg2];
+          for (const seg3 of segments)
+            keywords = keywords[seg3];
           for (const key in rules) {
             const rule = rules[key];
             if (typeof rule != "object")
@@ -7464,6 +7464,12 @@ async function listProfiles(env = process.env) {
     };
   });
 }
+async function getActiveProfileSummary(env = process.env) {
+  const store = await readCredentialStore(env);
+  if (!store.activeProfile) return null;
+  const active = store.profiles[store.activeProfile];
+  return active ? { name: store.activeProfile, baseUrl: active.baseUrl } : null;
+}
 function resolveProfileKey(store, selector) {
   const trimmed = selector.trim();
   if (!trimmed) return null;
@@ -7619,6 +7625,97 @@ async function postForm(baseUrl, path, params, fetchImpl = fetch) {
   const body = await res.json().catch(() => ({}));
   return { status: res.status, body };
 }
+var RESEARCH_KEY_RE = /^llx_[A-Za-z0-9_-]{16,128}$/;
+function resolveResearchApiConfig(env = process.env) {
+  const rawUrl = envValue(env.LITCO_RESEARCH_API_URL);
+  const rawKey = envValue(env.LITCO_RESEARCH_API_KEY);
+  if (!rawUrl && !rawKey) return null;
+  if (!rawUrl || !rawKey) {
+    throw new ConfigError(
+      "Set both LITCO_RESEARCH_API_URL and LITCO_RESEARCH_API_KEY together, or leave both unset to route research through your firm's LitCo address."
+    );
+  }
+  const baseUrl = normalizeBaseUrl(rawUrl, "LITCO_RESEARCH_API_URL");
+  if (tokenKind(rawKey) !== null) {
+    throw new ConfigError(
+      "LITCO_RESEARCH_API_KEY must be a standalone Research API key (llx_\u2026), not a LitCo connection token or firm key."
+    );
+  }
+  if (!RESEARCH_KEY_RE.test(rawKey)) {
+    throw new ConfigError("LITCO_RESEARCH_API_KEY must be a valid Research API key starting with llx_.");
+  }
+  return { baseUrl, apiKey: rawKey };
+}
+var ResearchApiClient = class {
+  constructor(config2, fetchImpl = fetch) {
+    this.fetchImpl = fetchImpl;
+    this.baseUrl = normalizeBaseUrl(config2.baseUrl, "LITCO_RESEARCH_API_URL");
+    if (tokenKind(config2.apiKey) !== null || !RESEARCH_KEY_RE.test(config2.apiKey)) {
+      throw new ConfigError("LITCO_RESEARCH_API_KEY must be a valid Research API key starting with llx_.");
+    }
+    this.apiKey = config2.apiKey;
+  }
+  fetchImpl;
+  baseUrl;
+  apiKey;
+  url(path, query) {
+    if (!path.startsWith("/v1/")) throw new Error("Research API path must start with /v1/");
+    const u = new URL(path, this.baseUrl);
+    if (u.origin !== this.baseUrl) throw new ConfigError("Research API URL origin mismatch.");
+    for (const [k, v] of Object.entries(query ?? {})) {
+      if (v !== void 0 && v !== null && v !== "") u.searchParams.set(k, String(v));
+    }
+    return u.toString();
+  }
+  async request(path, opts = {}) {
+    const headers = {
+      authorization: `Bearer ${this.apiKey}`,
+      accept: "application/json",
+      "user-agent": USER_AGENT
+    };
+    let body;
+    if (opts.json !== void 0) {
+      headers["content-type"] = "application/json";
+      body = JSON.stringify(opts.json);
+    }
+    const res = await this.fetchImpl(this.url(path, opts.query), {
+      method: opts.method ?? "GET",
+      headers,
+      body,
+      redirect: "error"
+    });
+    if (!res.ok) {
+      let code = "";
+      let message = "";
+      try {
+        const j = await res.json();
+        if (j.error && typeof j.error === "object") {
+          const nested = j.error;
+          code = typeof nested.code === "string" ? nested.code : "";
+          message = typeof nested.message === "string" ? nested.message.trim().slice(0, 500) : "";
+        } else {
+          code = typeof j.error === "string" ? j.error : "";
+          message = typeof j.message === "string" ? j.message.trim().slice(0, 500) : typeof j.detail === "string" ? j.detail.trim().slice(0, 500) : "";
+        }
+      } catch {
+      }
+      if (res.status === 401) {
+        throw new ApiError(401, code || "unauthorized", "LitCo Research API refused the key (unknown, revoked, or expired).");
+      }
+      if (res.status === 429) {
+        throw new ApiError(429, code || "rate_limited", "LitCo Research API rate limit exceeded \u2014 wait a moment and retry.");
+      }
+      throw new ApiError(
+        res.status,
+        code,
+        message ? `LitCo Research API returned HTTP ${res.status}${code ? ` (${code})` : ""}: ${message}` : `LitCo Research API returned HTTP ${res.status}${code ? ` (${code})` : ""}.`
+      );
+    }
+    const ct = res.headers.get("content-type") ?? "";
+    if (!ct.includes("json")) return await res.text();
+    return await res.json();
+  }
+};
 
 // src/login.ts
 var CLIENT_IDS = ["grokbot", "claude-code", "cursor", "chatgpt", "other"];
@@ -7684,8 +7781,388 @@ async function login(input) {
   throw new Error("The code expired before it was approved. Run `litco-mcp login` again.");
 }
 
+// src/mcp-config.ts
+import { randomBytes } from "node:crypto";
+import { mkdir as mkdir2, readFile as readFile2, rename, rm as rm2, writeFile as writeFile2 } from "node:fs/promises";
+import { homedir as homedir2 } from "node:os";
+import { dirname as dirname2, join as join2 } from "node:path";
+var MCP_CONFIG_CLIENTS = [
+  "claude-desktop",
+  "claude-code",
+  "cursor",
+  "chatgpt",
+  "copilot",
+  "generic"
+];
+var SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+var DEFAULT_NPX_PACKAGE = "github:yavarb/litco-cursor-plugin";
+function validateMcpConfigClient(raw) {
+  const normalized = raw.trim().toLowerCase();
+  if (MCP_CONFIG_CLIENTS.includes(normalized)) {
+    return normalized;
+  }
+  throw new ConfigError(`--client must be one of ${MCP_CONFIG_CLIENTS.join(", ")}.`);
+}
+function validateServerName(raw) {
+  const trimmed = raw.trim();
+  if (!SERVER_NAME_RE.test(trimmed)) {
+    throw new ConfigError("Server name must be 1\u201364 letters, digits, underscores, or hyphens.");
+  }
+  return trimmed;
+}
+function defaultClientConfigPath(client, opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const home = opts.homeDir ?? homedir2();
+  const env = opts.env ?? process.env;
+  if (client === "claude-desktop") {
+    if (platform === "darwin") {
+      return join2(home, "Library", "Application Support", "Claude", "claude_desktop_config.json");
+    }
+    if (platform === "win32") {
+      const appData = env.APPDATA?.trim() || join2(home, "AppData", "Roaming");
+      return join2(appData, "Claude", "claude_desktop_config.json");
+    }
+    const xdg = env.XDG_CONFIG_HOME?.trim() || join2(home, ".config");
+    return join2(xdg, "Claude", "claude_desktop_config.json");
+  }
+  if (client === "cursor") {
+    return join2(home, ".cursor", "mcp.json");
+  }
+  if (client === "claude-code") {
+    return join2(home, ".claude.json");
+  }
+  return void 0;
+}
+function buildLoginCommand(client, firm, url) {
+  const loginClient = client === "cursor" ? "cursor" : client === "claude-code" ? "claude-code" : client === "chatgpt" ? "chatgpt" : "other";
+  const parts = ["npx", "-y", DEFAULT_NPX_PACKAGE, "login", "--client", loginClient];
+  if (client === "claude-desktop") parts.push("--name", '"Claude Desktop"');
+  else if (client === "copilot") parts.push("--name", '"Microsoft 365 Copilot"');
+  if (firm) parts.push("--firm", firm);
+  else if (url) parts.push("--url", url);
+  return parts.join(" ");
+}
+async function buildMcpConfig(opts) {
+  const env = opts.env ?? process.env;
+  const serverName = validateServerName(opts.serverName ?? "litco");
+  const readOnly = Boolean(opts.readOnly);
+  if (opts.firm !== void 0 && opts.url !== void 0) {
+    throw new ConfigError("Pass either --firm or --url, not both.");
+  }
+  let firm;
+  let explicitUrl;
+  let baseUrl;
+  if (opts.firm !== void 0) {
+    firm = validateFirmSlug(opts.firm);
+    baseUrl = resolveBaseUrl(env, { firm });
+  } else if (opts.url !== void 0) {
+    explicitUrl = normalizeBaseUrl(opts.url, "--url");
+    baseUrl = explicitUrl;
+  } else {
+    const active = await getActiveProfileSummary(env);
+    baseUrl = resolveBaseUrl(env, { fallback: active?.baseUrl ?? DEFAULT_BASE_URL });
+    if (active && baseUrl === active.baseUrl && /^[a-z0-9][a-z0-9-]{0,62}$/.test(active.name)) {
+      firm = active.name;
+    }
+  }
+  const serverArgs = [];
+  let command;
+  if (opts.command) {
+    const trimmedCmd = opts.command.trim();
+    if (!trimmedCmd) throw new ConfigError("--command requires a non-empty executable path.");
+    command = trimmedCmd;
+  } else {
+    command = "npx";
+    serverArgs.push("-y", DEFAULT_NPX_PACKAGE);
+  }
+  if (opts.firm !== void 0 && firm) {
+    serverArgs.push("--firm", firm);
+  } else if (explicitUrl) {
+    serverArgs.push("--url", explicitUrl);
+  } else if (baseUrl !== DEFAULT_BASE_URL) {
+    serverArgs.push("--url", baseUrl);
+  }
+  if (readOnly) {
+    serverArgs.push("--read-only");
+  }
+  const entryEnv = {};
+  if (opts.authEnv) {
+    entryEnv.LITCO_CONNECTION_TOKEN = "${LITCO_CONNECTION_TOKEN}";
+  }
+  if (readOnly) {
+    entryEnv.LITCO_READ_ONLY = "1";
+  }
+  const serverEntry = {
+    ...opts.client === "cursor" ? { type: "stdio" } : {},
+    command,
+    args: serverArgs,
+    ...Object.keys(entryEnv).length > 0 ? { env: entryEnv } : {}
+  };
+  const stdioConfig = { mcpServers: { [serverName]: serverEntry } };
+  const loginCommand = buildLoginCommand(opts.client, opts.firm ? firm : void 0, explicitUrl);
+  const defaultConfigPath = defaultClientConfigPath(opts.client, {
+    platform: opts.platform,
+    homeDir: opts.homeDir,
+    env
+  });
+  if (opts.client === "claude-desktop") {
+    return {
+      client: "claude-desktop",
+      transport: "stdio",
+      serverName,
+      baseUrl,
+      ...firm ? { firm } : {},
+      readOnly,
+      writable: true,
+      defaultConfigPath,
+      loginCommand,
+      config: stdioConfig,
+      serverEntry,
+      instructions: [
+        `1. Sign in once from your terminal (saves an origin-bound 0600 token to ~/.config/litco/connection.json):`,
+        `   ${loginCommand}`,
+        `2. Merge the config below into ${defaultConfigPath} (or run this command with --write).`,
+        `3. Quit and reopen Claude Desktop. Call litco_whoami to confirm your matters and research access.`
+      ]
+    };
+  }
+  if (opts.client === "claude-code") {
+    const envArgs = opts.authEnv ? ' -e LITCO_CONNECTION_TOKEN="${LITCO_CONNECTION_TOKEN}"' : "";
+    const cliCommand = `claude mcp add ${serverName}${envArgs} -- ${command} ${serverArgs.join(" ")}`.trim();
+    return {
+      client: "claude-code",
+      transport: "stdio",
+      serverName,
+      baseUrl,
+      ...firm ? { firm } : {},
+      readOnly,
+      writable: true,
+      defaultConfigPath,
+      cliCommand,
+      loginCommand,
+      config: stdioConfig,
+      serverEntry,
+      instructions: [
+        `1. Sign in once from your terminal:`,
+        `   ${loginCommand}`,
+        `2. Register the MCP server in Claude Code:`,
+        `   ${cliCommand}`,
+        `   (Or run this command with --write to merge into ${defaultConfigPath}.)`,
+        `3. Restart Claude Code and call litco_whoami to verify.`
+      ]
+    };
+  }
+  if (opts.client === "cursor") {
+    return {
+      client: "cursor",
+      transport: "stdio",
+      serverName,
+      baseUrl,
+      ...firm ? { firm } : {},
+      readOnly,
+      writable: true,
+      defaultConfigPath,
+      loginCommand,
+      config: stdioConfig,
+      serverEntry,
+      instructions: [
+        `1. Sign in once from your terminal:`,
+        `   ${loginCommand}`,
+        `2. Merge the config below into ${defaultConfigPath} (or run this command with --write).`,
+        `3. Reload MCP servers in Cursor (Settings \u2192 Tools & MCP) and call litco_whoami.`
+      ]
+    };
+  }
+  if (opts.client === "chatgpt") {
+    const mcpEndpoint = `${baseUrl}/api/mcp`;
+    const connectorConfig = {
+      client: "chatgpt",
+      serverName,
+      transport: "streamable-http",
+      fallbackTransport: "sse",
+      baseUrl,
+      mcpEndpoint,
+      authentication: {
+        type: "bearer",
+        header: "Authorization",
+        scheme: "Bearer",
+        tokenSource: "LitCo \u2192 Settings \u2192 Connections (personal lku_\u2026 token; never share a personal token across users)",
+        envReference: "${LITCO_CONNECTION_TOKEN}"
+      },
+      readOnly,
+      localStdioConfig: stdioConfig
+    };
+    return {
+      client: "chatgpt",
+      transport: "streamable-http",
+      serverName,
+      baseUrl,
+      ...firm ? { firm } : {},
+      readOnly,
+      writable: false,
+      loginCommand,
+      config: connectorConfig,
+      serverEntry,
+      instructions: [
+        `1. In LitCo (${baseUrl}), open Settings \u2192 Connections and create a personal connection token (lku_\u2026) scoped to your matters and LitCo Research.`,
+        `2. In ChatGPT (Settings \u2192 Connectors / Apps \u2192 Create custom MCP connector):`,
+        `   - Name: LitCo (${serverName})`,
+        `   - MCP Server URL: ${mcpEndpoint}`,
+        `   - Transport: Streamable HTTP (fallback: SSE)`,
+        `   - Authentication: Bearer token (paste your personal lku_\u2026 token into ChatGPT's encrypted credential field; never commit it to files or prompts).`,
+        `3. For local CLI / desktop MCP proxy setups, use the localStdioConfig block after running: ${loginCommand}`
+      ]
+    };
+  }
+  if (opts.client === "copilot") {
+    const mcpEndpoint = `${baseUrl}/api/mcp`;
+    const copilotConfig = {
+      client: "copilot",
+      serverName,
+      transport: "streamable-http",
+      fallbackTransport: "sse",
+      baseUrl,
+      mcpEndpoint,
+      authentication: {
+        type: "api-key-header",
+        header: "Authorization",
+        prefix: "Bearer ",
+        secretStore: "Store each user's personal lku_\u2026 connection token in Power Platform / Azure Key Vault; never share one personal token firm-wide.",
+        envReference: "${LITCO_CONNECTION_TOKEN}"
+      },
+      readOnly,
+      copilotStudioConnector: {
+        name: serverName,
+        description: "LitCo unified MCP \u2014 matter evidence (LitCo Review & Files), verified case-law research, and deterministic cite-checking.",
+        endpoint: mcpEndpoint,
+        transport: "streamable-http"
+      },
+      vscodeCopilotMcpConfig: {
+        servers: {
+          [serverName]: {
+            type: "stdio",
+            command,
+            args: serverArgs,
+            ...Object.keys(entryEnv).length > 0 ? { env: entryEnv } : {}
+          }
+        }
+      }
+    };
+    return {
+      client: "copilot",
+      transport: "streamable-http",
+      serverName,
+      baseUrl,
+      ...firm ? { firm } : {},
+      readOnly,
+      writable: false,
+      loginCommand,
+      config: copilotConfig,
+      serverEntry,
+      instructions: [
+        `1. Microsoft Copilot Studio / Microsoft 365 Copilot (remote MCP connector):`,
+        `   - Open Copilot Studio \u2192 Agents \u2192 Tools \u2192 Add a tool \u2192 Model Context Protocol (MCP).`,
+        `   - Server URL: ${mcpEndpoint} (Streamable HTTP; fallback SSE).`,
+        `   - Auth: Authorization header ("Bearer <personal lku_\u2026 token>") via per-user connection reference or Azure Key Vault.`,
+        `2. VS Code / GitHub Copilot local MCP (.vscode/mcp.json):`,
+        `   - Run: ${loginCommand}`,
+        `   - Paste the vscodeCopilotMcpConfig block into .vscode/mcp.json.`
+      ]
+    };
+  }
+  return {
+    client: "generic",
+    transport: "stdio",
+    serverName,
+    baseUrl,
+    ...firm ? { firm } : {},
+    readOnly,
+    writable: false,
+    loginCommand,
+    config: stdioConfig,
+    serverEntry,
+    instructions: [
+      `1. Sign in once from your terminal:`,
+      `   ${loginCommand}`,
+      `2. Paste the mcpServers block below into your MCP client configuration (or pass --write --config-path <file>).`,
+      `3. Call litco_whoami to verify your connection, matters, and research access.`
+    ]
+  };
+}
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+async function writeMcpConfig(targetPath, serverName, serverEntry) {
+  const safeName = validateServerName(serverName);
+  let root = {};
+  let created = false;
+  try {
+    const raw = await readFile2(targetPath, "utf8");
+    if (raw.trim().length > 0) {
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new ConfigError(`Refusing to overwrite ${targetPath}: existing file is not valid JSON.`);
+      }
+      if (!isPlainObject(parsed)) {
+        throw new ConfigError(`Refusing to overwrite ${targetPath}: expected a JSON object at top level.`);
+      }
+      root = parsed;
+    }
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      created = true;
+    } else {
+      throw err;
+    }
+  }
+  const existingServers = root.mcpServers;
+  if (existingServers !== void 0 && !isPlainObject(existingServers)) {
+    throw new ConfigError(`Refusing to overwrite ${targetPath}: existing "mcpServers" field is not a JSON object.`);
+  }
+  const nextServers = {
+    ...existingServers,
+    [safeName]: serverEntry
+  };
+  const nextRoot = {
+    ...root,
+    mcpServers: nextServers
+  };
+  const dir = dirname2(targetPath);
+  await mkdir2(dir, { recursive: true });
+  const tmpPath = join2(dir, `.litco-mcp-config-${randomBytes(8).toString("hex")}.tmp`);
+  try {
+    await writeFile2(tmpPath, JSON.stringify(nextRoot, null, 2) + "\n", "utf8");
+    await rename(tmpPath, targetPath);
+  } catch (err) {
+    await rm2(tmpPath, { force: true }).catch(() => {
+    });
+    throw err;
+  }
+  return { path: targetPath, created, serverName: safeName };
+}
+function formatMcpConfigOutput(result, opts = {}) {
+  if (opts.json) {
+    return JSON.stringify(result.config, null, 2);
+  }
+  const lines = [
+    `LitCo MCP setup \u2014 ${result.client} (${result.baseUrl})`,
+    "",
+    ...result.instructions
+  ];
+  if (result.cliCommand) {
+    lines.push("", "Quick CLI command:", `  ${result.cliCommand}`);
+  }
+  lines.push("", "Configuration:", JSON.stringify(result.config, null, 2));
+  if (opts.writtenTo) {
+    lines.push("", `Merged "${result.serverName}" into ${opts.writtenTo} (existing entries preserved).`);
+  }
+  return lines.join("\n");
+}
+
 // src/mcp-server.ts
-import { readFile as readFile2, stat } from "node:fs/promises";
+import { readFile as readFile3, stat } from "node:fs/promises";
 import { basename } from "node:path";
 
 // node_modules/zod/v3/external.js
@@ -11820,7 +12297,7 @@ __export(util_exports, {
   getParsedType: () => getParsedType2,
   getSizableOrigin: () => getSizableOrigin,
   isObject: () => isObject,
-  isPlainObject: () => isPlainObject,
+  isPlainObject: () => isPlainObject2,
   issue: () => issue,
   joinValues: () => joinValues,
   jsonStringifyReplacer: () => jsonStringifyReplacer,
@@ -11968,7 +12445,7 @@ var allowsEval = cached(() => {
     return false;
   }
 });
-function isPlainObject(o) {
+function isPlainObject2(o) {
   if (isObject(o) === false)
     return false;
   const ctor = o.constructor;
@@ -12153,7 +12630,7 @@ function omit(schema, mask) {
   });
 }
 function extend(schema, shape) {
-  if (!isPlainObject(shape)) {
+  if (!isPlainObject2(shape)) {
     throw new Error("Invalid input to extend: expected a plain object");
   }
   const def = {
@@ -13755,7 +14232,7 @@ function mergeValues2(a, b) {
   if (a instanceof Date && b instanceof Date && +a === +b) {
     return { valid: true, data: a };
   }
-  if (isPlainObject(a) && isPlainObject(b)) {
+  if (isPlainObject2(a) && isPlainObject2(b)) {
     const bKeys = Object.keys(b);
     const sharedKeys = Object.keys(a).filter((key) => bKeys.indexOf(key) !== -1);
     const newObj = { ...a, ...b };
@@ -13812,7 +14289,7 @@ var $ZodRecord = /* @__PURE__ */ $constructor("$ZodRecord", (inst, def) => {
   $ZodType.init(inst, def);
   inst._zod.parse = (payload, ctx) => {
     const input = payload.value;
-    if (!isPlainObject(input)) {
+    if (!isPlainObject2(input)) {
       payload.issues.push({
         expected: "record",
         code: "invalid_type",
@@ -15666,14 +16143,14 @@ function getDotPath(path) {
   if (path.length === 0) {
     return "object root";
   }
-  return path.reduce((acc, seg2, index) => {
+  return path.reduce((acc, seg3, index) => {
     if (index === 0) {
-      return String(seg2);
+      return String(seg3);
     }
-    if (typeof seg2 === "number") {
-      return `${acc}[${seg2}]`;
+    if (typeof seg3 === "number") {
+      return `${acc}[${seg3}]`;
     }
-    return `${acc}.${seg2}`;
+    return `${acc}.${seg3}`;
   }, "");
 }
 function getParseErrorMessage(error2) {
@@ -20229,7 +20706,7 @@ var Protocol = class {
     };
   }
 };
-function isPlainObject2(value) {
+function isPlainObject3(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 function mergeCapabilities(base, additional) {
@@ -20240,7 +20717,7 @@ function mergeCapabilities(base, additional) {
     if (addValue === void 0)
       continue;
     const baseValue = result[k];
-    if (isPlainObject2(baseValue) && isPlainObject2(addValue)) {
+    if (isPlainObject3(baseValue) && isPlainObject3(addValue)) {
       result[k] = { ...baseValue, ...addValue };
     } else {
       result[k] = addValue;
@@ -21922,6 +22399,906 @@ var StdioServerTransport = class {
   }
 };
 
+// src/cite-check.ts
+var seg = (s) => encodeURIComponent(s);
+var FUZZY_SIMILARITY_THRESHOLD = 0.55;
+var MAX_LCS_WORDS = 240;
+function normalizeCorpusText(text) {
+  return text.replace(/\u00AD/g, "").replace(/[‘’ʼ]/g, "'").replace(/[“”]/g, '"').toLowerCase().replace(/\s+/g, " ").trim();
+}
+function normalizeQuoteSide(quote) {
+  const withoutAlterations = quote.replace(/\[([A-Za-z])\]/g, "$1").replace(/\[[^\]]{0,80}\]/g, " ").replace(/…/g, " ").replace(/\.\.\./g, " ");
+  return normalizeCorpusText(withoutAlterations);
+}
+function tokenizeWords(text) {
+  return normalizeCorpusText(text).split(/[^a-z0-9']+/).filter(Boolean);
+}
+function buildWordDiff(claimed, actual) {
+  const a = normalizeQuoteSide(claimed).split(/\s+/).filter(Boolean).slice(0, MAX_LCS_WORDS);
+  const b = normalizeCorpusText(actual).split(/\s+/).filter(Boolean).slice(0, MAX_LCS_WORDS);
+  const n = a.length;
+  const m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i2 = n - 1; i2 >= 0; i2--) {
+    for (let j2 = m - 1; j2 >= 0; j2--) {
+      dp[i2][j2] = a[i2] === b[j2] ? dp[i2 + 1][j2 + 1] + 1 : Math.max(dp[i2 + 1][j2], dp[i2][j2 + 1]);
+    }
+  }
+  const chunks = [];
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) {
+      chunks.push(a[i]);
+      i++;
+      j++;
+    } else if (i < n && (j === m || dp[i + 1][j] >= dp[i][j + 1])) {
+      chunks.push(`-${a[i]}`);
+      i++;
+    } else if (j < m) {
+      chunks.push(`+${b[j]}`);
+      j++;
+    }
+  }
+  return chunks.join(" ");
+}
+function detectPageForOffset(text, offset) {
+  if (offset < 0 || offset > text.length) return null;
+  const markerRe = /(?:^|\n)\s*(?:---\s*Page\s+(\d+)\s*---|\[Page\s+(\d+)\])/gi;
+  let lastPage = null;
+  let foundExplicitMarker = false;
+  for (const match of text.matchAll(markerRe)) {
+    foundExplicitMarker = true;
+    const idx = match.index ?? 0;
+    if (idx <= offset) {
+      const num = Number(match[1] ?? match[2]);
+      if (Number.isInteger(num) && num >= 1) lastPage = num;
+    } else {
+      break;
+    }
+  }
+  if (foundExplicitMarker) return lastPage ?? 1;
+  if (text.includes("\f")) {
+    let page = 1;
+    for (let i = 0; i < offset; i++) {
+      if (text.charCodeAt(i) === 12) page++;
+    }
+    return page;
+  }
+  return null;
+}
+function extractRawExcerpt(source, normalizedQuote) {
+  const words = normalizedQuote.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return { excerpt: source.slice(0, 300), rawOffset: 0 };
+  const escaped = words.slice(0, Math.min(words.length, 40)).map(
+    (w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/'/g, "['\u2018\u2019\u02BC]").replace(/"/g, '["\u201C\u201D]')
+  );
+  const re = new RegExp(escaped.join("[\\s\\u00AD]+"), "i");
+  const m = re.exec(source);
+  if (m && m.index !== void 0) {
+    return { excerpt: m[0], rawOffset: m.index };
+  }
+  return { excerpt: normalizedQuote, rawOffset: 0 };
+}
+function verifyQuoteInText(quote, sourceText, opts = {}) {
+  const normQuote = normalizeQuoteSide(quote);
+  if (normQuote.length < 3) {
+    return { verdict: "not_checked", reason: "Quotation is too short after normalization to verify reliably." };
+  }
+  const normSource = normalizeCorpusText(sourceText);
+  if (!normSource) {
+    return { verdict: "not_found", reason: "Source document has no extracted text." };
+  }
+  if (normSource.includes(normQuote)) {
+    const { excerpt, rawOffset } = extractRawExcerpt(sourceText, normQuote);
+    const detectedPage = detectPageForOffset(sourceText, rawOffset);
+    const pinpointCorrect = opts.claimedPage !== void 0 && detectedPage !== null ? detectedPage === opts.claimedPage : void 0;
+    return {
+      verdict: "verified_exact",
+      similarity: 1,
+      matchedText: excerpt.slice(0, 1200),
+      detectedPage,
+      ...pinpointCorrect !== void 0 ? { pinpointCorrect } : {}
+    };
+  }
+  const quoteWords = tokenizeWords(normQuote);
+  const sourceWords = tokenizeWords(sourceText);
+  if (quoteWords.length === 0 || sourceWords.length === 0) {
+    return { verdict: "not_found" };
+  }
+  const quoteCounts = /* @__PURE__ */ new Map();
+  for (const w of quoteWords) quoteCounts.set(w, (quoteCounts.get(w) ?? 0) + 1);
+  const windowSize = Math.min(sourceWords.length, Math.max(quoteWords.length, Math.ceil(quoteWords.length * 1.15)));
+  let bestScore = 0;
+  let bestStart = 0;
+  const winCounts = /* @__PURE__ */ new Map();
+  let overlap = 0;
+  const addWord = (w) => {
+    const prev = winCounts.get(w) ?? 0;
+    const target = quoteCounts.get(w) ?? 0;
+    if (prev < target) overlap++;
+    winCounts.set(w, prev + 1);
+  };
+  const removeWord = (w) => {
+    const prev = winCounts.get(w) ?? 0;
+    const target = quoteCounts.get(w) ?? 0;
+    if (prev <= target) overlap--;
+    if (prev <= 1) winCounts.delete(w);
+    else winCounts.set(w, prev - 1);
+  };
+  for (let i = 0; i < windowSize; i++) addWord(sourceWords[i]);
+  bestScore = overlap / quoteWords.length;
+  for (let start = 1; start <= sourceWords.length - windowSize; start++) {
+    removeWord(sourceWords[start - 1]);
+    addWord(sourceWords[start + windowSize - 1]);
+    const score = overlap / quoteWords.length;
+    if (score > bestScore) {
+      bestScore = score;
+      bestStart = start;
+    }
+  }
+  if (bestScore >= FUZZY_SIMILARITY_THRESHOLD) {
+    const matchedSlice = sourceWords.slice(bestStart, bestStart + windowSize).join(" ");
+    const anchorWords = sourceWords.slice(bestStart, Math.min(bestStart + 5, sourceWords.length));
+    const { rawOffset } = extractRawExcerpt(sourceText, anchorWords.join(" "));
+    const detectedPage = detectPageForOffset(sourceText, rawOffset);
+    const pinpointCorrect = opts.claimedPage !== void 0 && detectedPage !== null ? detectedPage === opts.claimedPage : void 0;
+    return {
+      verdict: "verified_fuzzy",
+      similarity: Math.round(bestScore * 1e3) / 1e3,
+      matchedText: matchedSlice.slice(0, 1200),
+      diff: buildWordDiff(quote, matchedSlice),
+      detectedPage,
+      ...pinpointCorrect !== void 0 ? { pinpointCorrect } : {}
+    };
+  }
+  return { verdict: "not_found" };
+}
+function isStatuteCite(cite) {
+  const t = cite.trim();
+  return /^(?:usc|cfr):/i.test(t) || /\b(?:\d+\s+U\.?\s*S\.?\s*C\.?(?:\s*A\.?)?|\d+\s+C\.?\s*F\.?\s*R\.?|Pub\.?\s*L\.?\s*\d+-\d+)\b/i.test(t);
+}
+async function runResearchSearch(client, input, opts = {}) {
+  const scope = input.scope ?? (isStatuteCite(input.q) ? "statute" : "cases");
+  if (scope === "statute") {
+    const cite = input.q.trim();
+    if (cite.length > 120) {
+      throw new Error("Statute citation must be 3\u2013120 characters.");
+    }
+    if (opts.researchApi) {
+      return opts.researchApi.request(`/v1/statutes/${seg(cite)}`);
+    }
+    return client.request("/api/litlex/statute", { query: { cite } });
+  }
+  if (opts.researchApi) {
+    const courts = input.court ? input.court.split(",").map((c) => c.trim()).filter(Boolean) : void 0;
+    const filters = {};
+    if (courts && courts.length > 0) filters.courts = courts;
+    if (input.after) filters.decided_after = input.after;
+    if (input.before) filters.decided_before = input.before;
+    if (input.judge) filters.judge = input.judge;
+    if (input.reporter) filters.reporter = input.reporter;
+    if (input.treatment) filters.treatment_status = input.treatment;
+    return opts.researchApi.request("/v1/search", {
+      method: "POST",
+      json: {
+        query: input.q,
+        ...input.topK !== void 0 ? { top_k: input.topK } : {},
+        ...input.offset !== void 0 ? { offset: input.offset } : {},
+        ...input.sort !== void 0 ? { sort: input.sort } : {},
+        ...input.groupBy !== void 0 ? { group_by: input.groupBy } : {},
+        ...Object.keys(filters).length > 0 ? { filters } : {}
+      }
+    });
+  }
+  return client.request("/api/litlex/search", {
+    query: {
+      q: input.q,
+      topK: input.topK,
+      offset: input.offset,
+      mode: input.mode,
+      sort: input.sort,
+      groupBy: input.groupBy,
+      court: input.court,
+      level: input.level,
+      after: input.after,
+      before: input.before,
+      judge: input.judge,
+      reporter: input.reporter,
+      treatment: input.treatment,
+      reported: input.reported,
+      within: input.within
+    }
+  });
+}
+function asRecord(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v) ? v : null;
+}
+function pickString(obj, keys) {
+  if (!obj) return void 0;
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return void 0;
+}
+function extractResolvedOpinion(payload) {
+  const root = asRecord(payload);
+  const candidates = [];
+  if (Array.isArray(payload)) {
+    candidates.push(...payload);
+  } else if (root) {
+    if (Array.isArray(root.results)) candidates.push(...root.results);
+    if (Array.isArray(root.resolved)) candidates.push(...root.resolved);
+    if (Array.isArray(root.matches)) candidates.push(...root.matches);
+    const data = asRecord(root.data);
+    if (data) {
+      if (Array.isArray(data.matches)) candidates.push(...data.matches);
+      candidates.push(data);
+    }
+    candidates.push(root);
+  }
+  for (const item of candidates) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    if (Array.isArray(rec.matches) && rec.matches.length > 0) {
+      const m = asRecord(rec.matches[0]);
+      const id3 = pickString(m, ["opinion_id", "opinionId", "id", "short_id", "shortId"]);
+      if (id3) {
+        return {
+          opinionId: id3,
+          caseName: pickString(m, ["case_name", "caseName"]),
+          citation: pickString(m, ["citation", "canonical_cite", "cite"])
+        };
+      }
+    }
+    const id2 = pickString(rec, ["opinion_id", "opinionId", "short_id", "shortId"]);
+    if (id2) {
+      return {
+        opinionId: id2,
+        caseName: pickString(rec, ["case_name", "caseName"]),
+        citation: pickString(rec, ["citation", "canonical_cite", "cite"])
+      };
+    }
+  }
+  return null;
+}
+async function resolveCaseCitation(client, cite, opts = {}) {
+  const raw = opts.researchApi ? await opts.researchApi.request("/v1/cite/resolve", { query: { cite } }) : await client.request("/api/litlex/cite-resolve", { method: "POST", json: { cites: [cite] } });
+  return { resolved: extractResolvedOpinion(raw), raw };
+}
+async function runResearchCitator(client, input, opts = {}) {
+  if (!input.opinionId && !input.cite) {
+    throw new Error("Provide either opinionId or cite.");
+  }
+  let opinionId = input.opinionId?.trim();
+  let resolvedFrom;
+  if (!opinionId && input.cite) {
+    const { resolved, raw } = await resolveCaseCitation(client, input.cite, opts);
+    if (!resolved) {
+      return {
+        status: "unresolved",
+        cite: input.cite,
+        message: `Could not resolve "${input.cite}" in the verified case-law corpus.`,
+        resolution: raw
+      };
+    }
+    opinionId = resolved.opinionId;
+    resolvedFrom = {
+      cite: input.cite,
+      opinionId: resolved.opinionId,
+      ...resolved.caseName ? { caseName: resolved.caseName } : {}
+    };
+  }
+  const citator = opts.researchApi ? await opts.researchApi.request(`/v1/opinions/${seg(opinionId)}/citator`, {
+    query: { treatment: input.treatment, max_citing: input.limit }
+  }) : await client.request(`/api/litlex/opinions/${seg(opinionId)}/citator`, {
+    query: { treatment: input.treatment, limit: input.limit }
+  });
+  let authorities;
+  let authoritiesError;
+  if (input.includeAuthorities) {
+    try {
+      authorities = opts.researchApi ? await opts.researchApi.request(`/v1/opinions/${seg(opinionId)}/authorities`) : await client.request(`/api/litlex/opinions/${seg(opinionId)}/authorities`);
+    } catch (err) {
+      authoritiesError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  const citatorObj = asRecord(citator);
+  return {
+    ...citatorObj ?? { citator },
+    ...resolvedFrom ? { resolvedFrom } : {},
+    ...authorities !== void 0 ? { authorities } : {},
+    ...authoritiesError ? { authoritiesError } : {}
+  };
+}
+function summarizeResults(mode, results, briefName) {
+  let passed = 0;
+  let warnings = 0;
+  let failed = 0;
+  let unchecked = 0;
+  for (const r of results) {
+    if (r.status === "pass") passed++;
+    else if (r.status === "warning") warnings++;
+    else if (r.status === "fail") failed++;
+    else unchecked++;
+  }
+  return {
+    mode,
+    ...briefName !== void 0 ? { briefName } : {},
+    summary: {
+      total: results.length,
+      passed,
+      warnings,
+      failed,
+      unchecked,
+      allPassed: results.length > 0 && passed === results.length
+    },
+    results
+  };
+}
+function parseClaimedPage(pincite) {
+  if (typeof pincite === "number" && Number.isInteger(pincite) && pincite >= 1) return pincite;
+  if (typeof pincite === "string") {
+    const m = pincite.trim().match(/^(?:p\.?\s*|page\s+)?(\d+)$/i);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n >= 1) return n;
+    }
+  }
+  return void 0;
+}
+function classifyTreatment(citatorPayload) {
+  const root = asRecord(citatorPayload);
+  const data = asRecord(root?.data) ?? root;
+  if (!data) {
+    return { summary: { status: "unavailable" }, severity: "unknown" };
+  }
+  const assessment = asRecord(data.assessment);
+  const assessmentStatus = pickString(assessment, ["status"]);
+  const bannerStatus = pickString(data, ["banner_status", "bannerStatus"]);
+  const verdict = pickString(data, ["verdict"]);
+  const negativeCount = typeof data.negative_treatment_count === "number" ? data.negative_treatment_count : void 0;
+  const mostNegative = data.most_negative_treatment ?? void 0;
+  const effectiveStatus = bannerStatus ?? assessmentStatus ?? verdict ?? "unknown";
+  const summary = {
+    status: effectiveStatus,
+    ...bannerStatus ? { bannerStatus } : {},
+    ...negativeCount !== void 0 ? { negativeCount } : {},
+    ...mostNegative !== void 0 ? { mostNegative } : {}
+  };
+  if (bannerStatus === "negative" || assessmentStatus === "no" || verdict === "no") {
+    return {
+      summary,
+      severity: "fail",
+      issue: `Negative treatment flagged (${effectiveStatus}): authority may no longer be good law.`
+    };
+  }
+  if (bannerStatus === "caution" || assessmentStatus === "uncertain" || verdict === "uncertain") {
+    return {
+      summary,
+      severity: "warning",
+      issue: `Citator caution (${effectiveStatus}): review subsequent citing treatment before relying on this authority.`
+    };
+  }
+  return { summary, severity: "clean" };
+}
+function collectStatuteText(payload) {
+  const root = asRecord(payload);
+  const inner = asRecord(root?.statute) ?? asRecord(root?.data) ?? root;
+  if (!inner) return { found: false, text: "" };
+  const status = pickString(inner, ["status"]);
+  if (status === "not_found" || status === "unresolved") return { found: false, text: "" };
+  const unit = asRecord(inner.unit) ?? inner;
+  const parts = [];
+  const mainText = pickString(unit, ["text", "body", "content"]);
+  if (mainText) parts.push(mainText);
+  const children = Array.isArray(inner.children) ? inner.children : Array.isArray(unit.children) ? unit.children : [];
+  for (const child of children) {
+    const c = asRecord(child);
+    const t = pickString(c, ["text", "body", "content"]);
+    if (t) parts.push(t);
+  }
+  const citation = pickString(unit, ["citation", "cite"]) ?? pickString(inner, ["citation", "cite"]);
+  const title = pickString(unit, ["heading", "title", "name"]);
+  const found = status === "ok" || Boolean(citation) || parts.length > 0;
+  return { found, title, citation, text: parts.join("\n") };
+}
+async function checkCaseItem(client, item, index, opts) {
+  const issues = [];
+  let opinionId = item.opinionId?.trim();
+  let resolvedCaseName;
+  let resolvedCitation = item.cite?.trim();
+  let found = Boolean(opinionId);
+  if (!opinionId && item.cite) {
+    const { resolved } = await resolveCaseCitation(client, item.cite, opts);
+    if (resolved) {
+      found = true;
+      opinionId = resolved.opinionId;
+      resolvedCaseName = resolved.caseName;
+      resolvedCitation = resolved.citation ?? item.cite;
+    } else {
+      issues.push(`Citation "${item.cite}" could not be resolved in the verified case-law corpus.`);
+      return {
+        index,
+        kind: "case",
+        passed: false,
+        status: "fail",
+        cite: item.cite,
+        resolved: { found: false, reason: "not_in_corpus" },
+        issues
+      };
+    }
+  }
+  let quoteCheck;
+  let quoteSeverity = "pass";
+  if (item.quote !== void 0) {
+    const trimmedQuote = item.quote.trim();
+    if (trimmedQuote.length < 15) {
+      quoteCheck = {
+        verdict: "not_checked",
+        reason: "Case-law quote verification requires at least 15 characters."
+      };
+      quoteSeverity = "unchecked";
+      issues.push("Quotation is shorter than 15 characters and could not be checked against the corpus.");
+    } else {
+      const rawCheck = opts.researchApi ? await opts.researchApi.request("/v1/cite-check", {
+        method: "POST",
+        json: {
+          quote: trimmedQuote,
+          ...opinionId ? { opinion_id: opinionId } : {},
+          ...item.paragraphNumber !== void 0 ? { paragraph_number: item.paragraphNumber } : {}
+        }
+      }) : await client.request("/api/litlex/cite-check", {
+        method: "POST",
+        json: {
+          quote: trimmedQuote,
+          ...opinionId ? { opinionId } : {},
+          ...item.paragraphNumber !== void 0 ? { paragraphNumber: item.paragraphNumber } : {}
+        }
+      });
+      const root = asRecord(rawCheck);
+      const data = asRecord(root?.data) ?? root;
+      const verdict = pickString(data, ["verdict"]) ?? "not_checked";
+      const match = asRecord(data?.match);
+      if (match) {
+        found = true;
+        opinionId = opinionId ?? pickString(match, ["opinion_id", "opinionId", "short_id"]);
+        resolvedCaseName = resolvedCaseName ?? pickString(match, ["case_name", "caseName"]);
+      }
+      const pinpointCorrect = typeof data?.pinpoint_correct === "boolean" ? data.pinpoint_correct : void 0;
+      const reason = pickString(data, ["reason"]);
+      quoteCheck = {
+        verdict,
+        ...typeof match?.similarity === "number" ? { similarity: match.similarity } : {},
+        ...pickString(match, ["diff"]) ? { diff: pickString(match, ["diff"]) } : {},
+        ...pickString(match, ["matched_text", "matchedText"]) ? { matchedText: pickString(match, ["matched_text", "matchedText"]) } : {},
+        ...pickString(match, ["anchor"]) ? { anchor: pickString(match, ["anchor"]) } : {},
+        ...typeof match?.paragraph_number === "number" ? { matchedParagraph: match.paragraph_number } : {},
+        ...pinpointCorrect !== void 0 ? { pinpointCorrect } : {},
+        ...item.paragraphNumber !== void 0 ? { claimedPincite: item.paragraphNumber } : item.pincite !== void 0 ? { claimedPincite: item.pincite } : {},
+        ...reason ? { reason } : {}
+      };
+      if (verdict === "verified_fuzzy") {
+        quoteSeverity = "fail";
+        issues.push("Quotation only partially matches reporter text (fuzzy match \u2014 review exact word diff).");
+      } else if (verdict === "not_found") {
+        quoteSeverity = "fail";
+        issues.push("Quotation was not found in the cited opinion.");
+      } else if (verdict === "not_checked") {
+        quoteSeverity = "unchecked";
+        issues.push(reason ?? "Quotation could not be verified against the corpus.");
+      }
+      if (pinpointCorrect === false) {
+        quoteSeverity = "fail";
+        issues.push("Pincite mismatch: quotation appears at a different paragraph than claimed.");
+      }
+    }
+  }
+  let treatment;
+  let treatmentSeverity = "clean";
+  if (item.checkTreatment !== false && opinionId) {
+    try {
+      const citatorPayload = opts.researchApi ? await opts.researchApi.request(`/v1/opinions/${seg(opinionId)}/citator`, { query: { max_citing: 5 } }) : await client.request(`/api/litlex/opinions/${seg(opinionId)}/citator`, { query: { limit: 5 } });
+      const classified = classifyTreatment(citatorPayload);
+      treatment = classified.summary;
+      treatmentSeverity = classified.severity;
+      if (classified.issue) issues.push(classified.issue);
+    } catch {
+      treatment = { status: "unavailable" };
+      treatmentSeverity = "unknown";
+    }
+  }
+  let status;
+  if (!found || quoteSeverity === "fail" || treatmentSeverity === "fail") {
+    status = "fail";
+  } else if (quoteSeverity === "unchecked") {
+    status = "unchecked";
+  } else if (treatmentSeverity === "warning") {
+    status = "warning";
+  } else {
+    status = "pass";
+  }
+  return {
+    index,
+    kind: "case",
+    passed: status === "pass",
+    status,
+    ...item.cite ? { cite: item.cite } : {},
+    ...opinionId ? { opinionId } : {},
+    resolved: {
+      found,
+      ...resolvedCaseName ? { caseName: resolvedCaseName } : {},
+      ...resolvedCitation ? { citation: resolvedCitation } : {}
+    },
+    ...quoteCheck ? { quoteCheck } : {},
+    ...treatment ? { treatment } : {},
+    issues
+  };
+}
+async function checkStatuteItem(client, item, index, opts) {
+  const cite = item.cite?.trim();
+  if (!cite) {
+    return {
+      index,
+      kind: "statute",
+      passed: false,
+      status: "fail",
+      resolved: { found: false, reason: "missing_cite" },
+      issues: ["Statute check requires a statute or CFR citation (cite)."]
+    };
+  }
+  const raw = opts.researchApi ? await opts.researchApi.request(`/v1/statutes/${seg(cite)}`) : await client.request("/api/litlex/statute", { query: { cite } });
+  const parsed = collectStatuteText(raw);
+  if (!parsed.found) {
+    return {
+      index,
+      kind: "statute",
+      passed: false,
+      status: "fail",
+      cite,
+      resolved: { found: false, reason: "not_in_corpus" },
+      issues: [`Statute or regulation "${cite}" was not found in the corpus.`]
+    };
+  }
+  const issues = [];
+  let quoteCheck;
+  let status = "pass";
+  if (item.quote !== void 0) {
+    const local = verifyQuoteInText(item.quote, parsed.text);
+    quoteCheck = {
+      verdict: local.verdict,
+      ...local.similarity !== void 0 ? { similarity: local.similarity } : {},
+      ...local.diff ? { diff: local.diff } : {},
+      ...local.matchedText ? { matchedText: local.matchedText } : {},
+      ...local.reason ? { reason: local.reason } : {}
+    };
+    if (local.verdict === "verified_fuzzy") {
+      status = "fail";
+      issues.push("Quotation only partially matches statutory text (fuzzy match \u2014 review exact word diff).");
+    } else if (local.verdict === "not_found") {
+      status = "fail";
+      issues.push(`Quotation was not found in ${parsed.citation ?? cite}.`);
+    } else if (local.verdict === "not_checked") {
+      status = "unchecked";
+      if (local.reason) issues.push(local.reason);
+    }
+  }
+  return {
+    index,
+    kind: "statute",
+    passed: status === "pass",
+    status,
+    cite,
+    resolved: {
+      found: true,
+      ...parsed.citation ? { citation: parsed.citation } : {},
+      ...parsed.title ? { title: parsed.title } : {}
+    },
+    ...quoteCheck ? { quoteCheck } : {},
+    issues
+  };
+}
+function extractDocumentIdAndMeta(searchPayload, bates) {
+  const root = asRecord(searchPayload);
+  const rows = Array.isArray(searchPayload) ? searchPayload : Array.isArray(root?.documents) ? root.documents : Array.isArray(root?.results) ? root.results : Array.isArray(root?.hits) ? root.hits : [];
+  const normBates = bates.trim().toLowerCase();
+  let fallback = null;
+  for (const row of rows) {
+    const rec = asRecord(row);
+    if (!rec) continue;
+    const documentId = pickString(rec, ["id", "documentId", "document_id"]);
+    if (!documentId) continue;
+    const batesBegin = pickString(rec, ["batesBegin", "bates_begin", "batesStart", "bates_start", "bates"]);
+    const batesEnd = pickString(rec, ["batesEnd", "bates_end"]);
+    const batesRange = batesBegin && batesEnd && batesBegin !== batesEnd ? `${batesBegin}\u2013${batesEnd}` : batesBegin;
+    const candidate = {
+      documentId,
+      title: pickString(rec, ["title", "fileName", "file_name", "subject"]),
+      batesRange
+    };
+    if (batesBegin?.toLowerCase() === normBates || batesEnd?.toLowerCase() === normBates) {
+      return candidate;
+    }
+    if (!fallback) fallback = candidate;
+  }
+  return fallback;
+}
+function extractDocumentText(payload) {
+  if (typeof payload === "string") return payload;
+  const rec = asRecord(payload);
+  return pickString(rec, ["text", "extractedText", "extracted_text", "body", "content"]) ?? "";
+}
+async function checkBatesItem(client, item, index) {
+  if (client.kind !== "connection") {
+    return {
+      index,
+      kind: "bates",
+      passed: false,
+      status: "fail",
+      ...item.bates ? { bates: item.bates } : {},
+      ...item.documentId ? { documentId: item.documentId } : {},
+      resolved: { found: false, reason: "requires_connection_token" },
+      issues: [
+        "Matter Bates verification requires a personal LitCo connection token (lku_\u2026); a firm API key (lkf_\u2026) reaches published case law only."
+      ]
+    };
+  }
+  let documentId = item.documentId?.trim();
+  let title;
+  let batesRange = item.bates?.trim();
+  if (!documentId) {
+    if (!item.matterId || !item.bates) {
+      return {
+        index,
+        kind: "bates",
+        passed: false,
+        status: "fail",
+        ...item.bates ? { bates: item.bates } : {},
+        resolved: { found: false, reason: "missing_locator" },
+        issues: ["Provide either documentId or both matterId and bates to verify a matter document."]
+      };
+    }
+    const searchResult = await client.request(`/api/matters/${seg(item.matterId)}/search`, {
+      query: { bates: item.bates.trim(), limit: 5 }
+    });
+    const matched = extractDocumentIdAndMeta(searchResult, item.bates);
+    if (!matched) {
+      return {
+        index,
+        kind: "bates",
+        passed: false,
+        status: "fail",
+        bates: item.bates,
+        resolved: { found: false, reason: "bates_not_found" },
+        issues: [`No document matching Bates "${item.bates}" was found in this matter.`]
+      };
+    }
+    documentId = matched.documentId;
+    title = matched.title;
+    batesRange = matched.batesRange ?? batesRange;
+  } else {
+    try {
+      const meta = asRecord(await client.request(`/api/documents/${seg(documentId)}`));
+      title = pickString(meta, ["title", "fileName", "file_name", "subject"]);
+      const begin = pickString(meta, ["batesBegin", "bates_begin", "bates"]);
+      const end = pickString(meta, ["batesEnd", "bates_end"]);
+      if (begin) batesRange = end && end !== begin ? `${begin}\u2013${end}` : begin;
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+        throw err;
+      }
+    }
+  }
+  const textPayload = await client.request(`/api/documents/${seg(documentId)}/text`);
+  const docText = extractDocumentText(textPayload);
+  const issues = [];
+  let quoteCheck;
+  let status = "pass";
+  if (item.quote !== void 0) {
+    const claimedPage = parseClaimedPage(item.pincite ?? item.paragraphNumber);
+    const local = verifyQuoteInText(item.quote, docText, { claimedPage });
+    quoteCheck = {
+      verdict: local.verdict,
+      ...local.similarity !== void 0 ? { similarity: local.similarity } : {},
+      ...local.diff ? { diff: local.diff } : {},
+      ...local.matchedText ? { matchedText: local.matchedText } : {},
+      ...local.pinpointCorrect !== void 0 ? { pinpointCorrect: local.pinpointCorrect } : {},
+      ...claimedPage !== void 0 ? { claimedPincite: claimedPage } : item.pincite !== void 0 ? { claimedPincite: item.pincite } : {},
+      ...local.reason ? { reason: local.reason } : {}
+    };
+    if (local.verdict === "verified_fuzzy") {
+      status = "fail";
+      issues.push("Quotation only partially matches matter document text (fuzzy match \u2014 review exact word diff).");
+    } else if (local.verdict === "not_found") {
+      status = "fail";
+      issues.push(`Quotation was not found in matter document ${batesRange ?? documentId}.`);
+    } else if (local.verdict === "not_checked") {
+      status = "unchecked";
+      if (local.reason) issues.push(local.reason);
+    }
+    if (local.pinpointCorrect === false) {
+      status = "fail";
+      issues.push(
+        `Page pincite mismatch: quotation appears on page ${local.detectedPage ?? "unknown"}, not page ${claimedPage}.`
+      );
+    }
+  }
+  return {
+    index,
+    kind: "bates",
+    passed: status === "pass",
+    status,
+    ...item.bates ? { bates: item.bates } : {},
+    documentId,
+    resolved: {
+      found: true,
+      ...title ? { title } : {},
+      ...batesRange ? { batesRange } : {}
+    },
+    ...quoteCheck ? { quoteCheck } : {},
+    issues
+  };
+}
+function normalizeBriefCheckResponse(raw) {
+  const root = asRecord(raw);
+  const report = asRecord(root?.report) ?? root;
+  const briefName = typeof root?.briefName === "string" ? root.briefName : null;
+  const authorities = Array.isArray(report?.authorities) ? report.authorities : [];
+  const results = authorities.map((entry, index) => {
+    const rec = asRecord(entry) ?? {};
+    const kind = rec.kind === "statute" ? "statute" : "case";
+    const citeAsWritten = pickString(rec, ["citeAsWritten", "cite"]) ?? "";
+    const res = asRecord(rec.resolution) ?? {};
+    const resStatus = pickString(res, ["status"]) ?? "unresolved";
+    const found = resStatus === "resolved" || resStatus === "statute_resolved";
+    const quoteChecks = Array.isArray(rec.quoteChecks) ? rec.quoteChecks : [];
+    const firstQuote = asRecord(quoteChecks[0]);
+    const pincites = Array.isArray(rec.pincites) ? rec.pincites : [];
+    const firstPincite = asRecord(pincites[0]);
+    const treatmentRec = asRecord(rec.treatment);
+    const overall = pickString(rec, ["overall"]);
+    const issues = [];
+    if (!found) {
+      issues.push(`Authority "${citeAsWritten}" could not be resolved (${pickString(res, ["reason"]) ?? resStatus}).`);
+    }
+    let worstQuoteVerdict;
+    for (const q of quoteChecks) {
+      const qr = asRecord(q);
+      const v = pickString(qr, ["verdict"]);
+      if (v === "not_found") {
+        worstQuoteVerdict = "not_found";
+        issues.push("Quotation was not found in the cited authority.");
+      } else if (v === "verified_fuzzy" && worstQuoteVerdict !== "not_found") {
+        worstQuoteVerdict = "verified_fuzzy";
+        issues.push("Quotation only partially matches reporter text (review word diff).");
+      } else if (v === "not_checked" && !worstQuoteVerdict) {
+        worstQuoteVerdict = "not_checked";
+      } else if (v === "verified_exact" && !worstQuoteVerdict) {
+        worstQuoteVerdict = "verified_exact";
+      }
+    }
+    const pinciteStatus = pickString(firstPincite, ["status"]);
+    if (pinciteStatus === "drift" || pinciteStatus === "out_of_range") {
+      issues.push(pickString(firstPincite, ["detail"]) ?? `Pincite issue: ${pinciteStatus}.`);
+    }
+    const treatmentVerdict = pickString(treatmentRec, ["verdict"]);
+    if (treatmentVerdict === "no") {
+      issues.push(pickString(treatmentRec, ["worstFlag"]) ?? "Negative subsequent treatment flagged.");
+    } else if (treatmentVerdict === "uncertain") {
+      issues.push(pickString(treatmentRec, ["worstFlag"]) ?? "Subsequent treatment caution.");
+    }
+    let status;
+    if (!found || worstQuoteVerdict === "not_found" || worstQuoteVerdict === "verified_fuzzy" || pinciteStatus === "drift" || pinciteStatus === "out_of_range" || treatmentVerdict === "no") {
+      status = "fail";
+    } else if (overall === "warning" || treatmentVerdict === "uncertain") {
+      status = "warning";
+    } else if (worstQuoteVerdict === "not_checked") {
+      status = "unchecked";
+    } else {
+      status = "pass";
+    }
+    return {
+      index,
+      kind,
+      passed: status === "pass",
+      status,
+      ...citeAsWritten ? { cite: citeAsWritten } : {},
+      ...pickString(res, ["opinionId"]) ? { opinionId: pickString(res, ["opinionId"]) } : {},
+      resolved: {
+        found,
+        ...pickString(res, ["caseName"]) ? { caseName: pickString(res, ["caseName"]) } : {},
+        ...citeAsWritten ? { citation: citeAsWritten } : {},
+        ...pickString(res, ["reason"]) ? { reason: pickString(res, ["reason"]) } : {}
+      },
+      ...firstQuote ? {
+        quoteCheck: {
+          verdict: pickString(firstQuote, ["verdict"]) ?? "not_checked",
+          ...typeof firstQuote.similarity === "number" ? { similarity: firstQuote.similarity } : {},
+          ...pickString(firstQuote, ["diff"]) ? { diff: pickString(firstQuote, ["diff"]) } : {},
+          ...pickString(firstQuote, ["matchedText"]) ? { matchedText: pickString(firstQuote, ["matchedText"]) } : {},
+          ...pickString(firstQuote, ["anchor"]) ? { anchor: pickString(firstQuote, ["anchor"]) } : {},
+          ...typeof firstQuote.matchedParagraph === "number" ? { matchedParagraph: firstQuote.matchedParagraph } : {},
+          ...pinciteStatus === "verified" ? { pinpointCorrect: true } : pinciteStatus === "drift" || pinciteStatus === "out_of_range" ? { pinpointCorrect: false } : {}
+        }
+      } : {},
+      ...treatmentRec ? {
+        treatment: {
+          status: treatmentVerdict ?? pickString(treatmentRec, ["status"]) ?? "unavailable",
+          ...typeof treatmentRec.negativeCount === "number" ? { negativeCount: treatmentRec.negativeCount } : {},
+          ...pickString(treatmentRec, ["worstFlag"]) ? { mostNegative: pickString(treatmentRec, ["worstFlag"]) } : {}
+        }
+      } : {},
+      issues
+    };
+  });
+  return summarizeResults("brief", results, briefName);
+}
+function inferItemKind(item) {
+  if (item.kind) return item.kind;
+  if (item.bates || item.documentId) return "bates";
+  if (item.cite && isStatuteCite(item.cite)) return "statute";
+  return "case";
+}
+async function runCiteCheck(client, input, opts = {}) {
+  if (input.briefText !== void 0 || input.briefDocumentId !== void 0) {
+    if (input.briefText !== void 0 && input.briefDocumentId !== void 0) {
+      throw new Error("Pass either briefText or briefDocumentId, not both.");
+    }
+    if (client.kind !== "connection") {
+      throw new Error(
+        "Full-brief cite-check requires a personal LitCo connection token (lku_\u2026). With a firm API key (lkf_\u2026), pass individual items in `citations` instead."
+      );
+    }
+    if (input.briefDocumentId !== void 0 && !input.matterId) {
+      throw new Error("matterId is required when checking a matter document with briefDocumentId.");
+    }
+    const raw = await client.request("/api/litlex/brief-check", {
+      method: "POST",
+      json: {
+        ...input.briefText !== void 0 ? { text: input.briefText } : {},
+        ...input.briefDocumentId !== void 0 ? { documentId: input.briefDocumentId } : {},
+        ...input.matterId !== void 0 ? { matterId: input.matterId } : {},
+        ...input.briefName !== void 0 ? { briefName: input.briefName } : {}
+      }
+    });
+    return normalizeBriefCheckResponse(raw);
+  }
+  const items = input.citations && input.citations.length > 0 ? input.citations : [
+    {
+      kind: input.kind,
+      cite: input.cite,
+      opinionId: input.opinionId,
+      quote: input.quote,
+      paragraphNumber: input.paragraphNumber,
+      pincite: input.pincite,
+      matterId: input.matterId,
+      bates: input.bates,
+      documentId: input.documentId,
+      checkTreatment: input.checkTreatment
+    }
+  ];
+  const hasAnyLocator = items.some((it) => it.cite || it.opinionId || it.quote || it.bates || it.documentId);
+  if (!hasAnyLocator) {
+    throw new Error(
+      "Provide a citation to check (cite, opinionId, quote, bates/documentId), a `citations` array, or `briefText`."
+    );
+  }
+  const results = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const kind = inferItemKind(item);
+    if (kind === "bates") {
+      results.push(await checkBatesItem(client, item, i));
+    } else if (kind === "statute") {
+      results.push(await checkStatuteItem(client, item, i, opts));
+    } else {
+      results.push(await checkCaseItem(client, item, i, opts));
+    }
+  }
+  return summarizeResults("citations", results);
+}
+
 // src/mcp-server.ts
 var MAX_TEXT_CHARS = 2e5;
 var MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
@@ -21946,10 +23323,11 @@ async function run(fn) {
   }
 }
 var id = (what) => external_exports.string().min(1).max(128).describe(what);
-var seg = (s) => encodeURIComponent(s);
+var seg2 = (s) => encodeURIComponent(s);
 function registerTools(server, client, opts) {
   const registered = [];
   const connection = client.kind === "connection";
+  const researchOpts = opts.researchApi ? { researchApi: opts.researchApi } : {};
   function tool(spec, description, shape, handler) {
     if (spec.write && opts.readOnly) return;
     if (!connection && spec.product !== "litlex") return;
@@ -21990,25 +23368,25 @@ function registerTools(server, client, opts) {
       dateTo: external_exports.string().max(10).optional().describe("YYYY-MM-DD"),
       bates: external_exports.string().max(100).optional()
     },
-    ({ matterId, ...query }) => client.request(`/api/matters/${seg(matterId)}/search`, { query })
+    ({ matterId, ...query }) => client.request(`/api/matters/${seg2(matterId)}/search`, { query })
   );
   tool(
     { name: "litkit_get_document", product: "litkit", write: false },
     "A document's metadata and review state.",
     { documentId: id("Document id") },
-    ({ documentId }) => client.request(`/api/documents/${seg(documentId)}`)
+    ({ documentId }) => client.request(`/api/documents/${seg2(documentId)}`)
   );
   tool(
     { name: "litkit_document_text", product: "litkit", write: false },
     "A document's extracted text.",
     { documentId: id("Document id") },
-    ({ documentId }) => client.request(`/api/documents/${seg(documentId)}/text`)
+    ({ documentId }) => client.request(`/api/documents/${seg2(documentId)}/text`)
   );
   tool(
     { name: "litkit_document_family", product: "litkit", write: false },
     "A document's family (parent email and attachments).",
     { documentId: id("Document id") },
-    ({ documentId }) => client.request(`/api/documents/${seg(documentId)}/family`)
+    ({ documentId }) => client.request(`/api/documents/${seg2(documentId)}/family`)
   );
   tool(
     { name: "litkit_list_tags", product: "litkit", write: false },
@@ -22020,25 +23398,25 @@ function registerTools(server, client, opts) {
     { name: "litkit_list_threads", product: "litkit", write: false },
     "A matter's threads.",
     { matterId: id("Matter id") },
-    ({ matterId }) => client.request(`/api/matters/${seg(matterId)}/threads`)
+    ({ matterId }) => client.request(`/api/matters/${seg2(matterId)}/threads`)
   );
   tool(
     { name: "litkit_get_thread", product: "litkit", write: false },
     "One thread with its posts.",
     { matterId: id("Matter id"), threadId: id("Thread id") },
-    ({ matterId, threadId }) => client.request(`/api/matters/${seg(matterId)}/threads/${seg(threadId)}`)
+    ({ matterId, threadId }) => client.request(`/api/matters/${seg2(matterId)}/threads/${seg2(threadId)}`)
   );
   tool(
     { name: "litkit_list_review_jobs", product: "litkit", write: false },
     "A matter's Review & Tag runs and their progress.",
     { matterId: id("Matter id") },
-    ({ matterId }) => client.request(`/api/matters/${seg(matterId)}/review-jobs`)
+    ({ matterId }) => client.request(`/api/matters/${seg2(matterId)}/review-jobs`)
   );
   tool(
     { name: "litkit_get_coding", product: "litkit", write: false },
     "A document's coding: its responsiveness, privilege and confidentiality calls (per review pass) and their history.",
     { documentId: id("Document id") },
-    ({ documentId }) => client.request(`/api/documents/${seg(documentId)}/coding`)
+    ({ documentId }) => client.request(`/api/documents/${seg2(documentId)}/coding`)
   );
   tool(
     { name: "litkit_tag_document", product: "litkit", write: true },
@@ -22048,13 +23426,13 @@ function registerTools(server, client, opts) {
       tagId: external_exports.string().uuid().describe("Tag id from litkit_list_tags"),
       scope: external_exports.enum(["doc", "attachments", "family"]).optional()
     },
-    ({ documentId, tagId, scope }) => client.request(`/api/documents/${seg(documentId)}/tags`, { method: "POST", json: { tagId, scope } })
+    ({ documentId, tagId, scope }) => client.request(`/api/documents/${seg2(documentId)}/tags`, { method: "POST", json: { tagId, scope } })
   );
   tool(
     { name: "litkit_untag_document", product: "litkit", write: true },
     "Remove a tag from a document.",
     { documentId: id("Document id"), tagId: external_exports.string().uuid() },
-    ({ documentId, tagId }) => client.request(`/api/documents/${seg(documentId)}/tags`, { method: "DELETE", json: { tagId } })
+    ({ documentId, tagId }) => client.request(`/api/documents/${seg2(documentId)}/tags`, { method: "DELETE", json: { tagId } })
   );
   const coding = (values, what) => external_exports.enum(values).nullable().optional().describe(`${what}; null clears it`);
   tool(
@@ -22074,14 +23452,14 @@ function registerTools(server, client, opts) {
       if (body.responsiveness === void 0 && body.privilege === void 0 && body.confidentiality === void 0) {
         throw new Error("Give a responsiveness, privilege or confidentiality call (null clears one).");
       }
-      return client.request(`/api/documents/${seg(documentId)}/coding`, { method: "PUT", json: body });
+      return client.request(`/api/documents/${seg2(documentId)}/coding`, { method: "PUT", json: body });
     }
   );
   tool(
     { name: "litkit_save_note", product: "litkit", write: true },
     "Save your note on a document (replaces your current note).",
     { documentId: id("Document id"), body: external_exports.string().max(2e4) },
-    ({ documentId, body }) => client.request(`/api/documents/${seg(documentId)}/notes`, { method: "PUT", json: { body } })
+    ({ documentId, body }) => client.request(`/api/documents/${seg2(documentId)}/notes`, { method: "PUT", json: { body } })
   );
   tool(
     { name: "litkit_post_to_thread", product: "litkit", write: true },
@@ -22094,7 +23472,7 @@ function registerTools(server, client, opts) {
         "true = don't address Ana with this post. Honored only in team or channel threads where Ana is a participant; in a private chat with Ana every post is answered regardless. Check the response's `agent` field."
       )
     },
-    ({ matterId, threadId, text, notForAna }) => client.request(`/api/matters/${seg(matterId)}/threads/${seg(threadId)}/messages`, {
+    ({ matterId, threadId, text, notForAna }) => client.request(`/api/matters/${seg2(matterId)}/threads/${seg2(threadId)}/messages`, {
       method: "POST",
       json: { text, ...notForAna ? { agent: "suppress" } : {} }
     })
@@ -22215,13 +23593,13 @@ function registerTools(server, client, opts) {
     { name: "litspace_list_files", product: "litspace", write: false },
     "List files in a matter's LitCo Files vault (optionally inside a folder).",
     { matterId: id("LitCo Review matter id"), parentId: external_exports.string().max(128).optional() },
-    ({ matterId, parentId }) => client.request(`/api/litspace/matters/${seg(matterId)}/files`, { query: { parentId } })
+    ({ matterId, parentId }) => client.request(`/api/litspace/matters/${seg2(matterId)}/files`, { query: { parentId } })
   );
   tool(
     { name: "litspace_search", product: "litspace", write: false },
     "Search a matter's LitCo Files vault.",
     { matterId: id("LitCo Review matter id"), q: external_exports.string().min(1).max(200) },
-    ({ matterId, q }) => client.request(`/api/litspace/matters/${seg(matterId)}/search`, { query: { q } })
+    ({ matterId, q }) => client.request(`/api/litspace/matters/${seg2(matterId)}/search`, { query: { q } })
   );
   tool(
     { name: "litspace_read_file", product: "litspace", write: false },
@@ -22230,7 +23608,7 @@ function registerTools(server, client, opts) {
       fileId: id("File id (litspaceFileId from litspace_list_files, or documentId from litspace_search)"),
       offset: external_exports.number().int().min(0).optional().describe("Character offset to start at (from nextOffset)")
     },
-    ({ fileId, offset }) => client.request(`/api/litspace/files/${seg(fileId)}/text`, {
+    ({ fileId, offset }) => client.request(`/api/litspace/files/${seg2(fileId)}/text`, {
       query: { offset: offset ? String(offset) : void 0, limit: String(READ_FILE_PAGE_CHARS) }
     })
   );
@@ -22247,13 +23625,13 @@ function registerTools(server, client, opts) {
       const info = await stat(path);
       if (!info.isFile()) throw new Error("path is not a file");
       if (info.size > MAX_UPLOAD_BYTES) throw new Error(`file is larger than ${MAX_UPLOAD_BYTES} bytes`);
-      const bytes = await readFile2(path);
+      const bytes = await readFile3(path);
       const form = new FormData();
       const name = filename ?? basename(path);
       form.set("file", new Blob([bytes]), name);
       form.set("filename", name);
       if (parentId) form.set("parentId", parentId);
-      return client.request(`/api/litspace/matters/${seg(matterId)}/files/upload`, { method: "POST", form });
+      return client.request(`/api/litspace/matters/${seg2(matterId)}/files/upload`, { method: "POST", form });
     }
   );
   tool(
@@ -22274,13 +23652,13 @@ function registerTools(server, client, opts) {
     { name: "litlex_get_opinion", product: "litlex", write: false },
     "An opinion's text and metadata.",
     { opinionId: id("Opinion id"), full: external_exports.boolean().optional() },
-    ({ opinionId, full }) => client.request(`/api/litlex/opinions/${seg(opinionId)}`, { query: { full: full ? "1" : void 0 } })
+    ({ opinionId, full }) => client.request(`/api/litlex/opinions/${seg2(opinionId)}`, { query: { full: full ? "1" : void 0 } })
   );
   tool(
     { name: "litlex_citator", product: "litlex", write: false },
     "How later cases treat an opinion.",
     { opinionId: id("Opinion id") },
-    ({ opinionId }) => client.request(`/api/litlex/opinions/${seg(opinionId)}/citator`)
+    ({ opinionId }) => client.request(`/api/litlex/opinions/${seg2(opinionId)}/citator`)
   );
   tool(
     { name: "litlex_resolve_citations", product: "litlex", write: false },
@@ -22304,6 +23682,74 @@ function registerTools(server, client, opts) {
     { cite: external_exports.string().min(1).max(200) },
     ({ cite }) => client.request("/api/litlex/statute", { query: { cite } })
   );
+  tool(
+    { name: "litco_research_search", product: "litlex", write: false },
+    "Search LitCo's verified legal research corpus: federal and state court opinions, U.S. Code statutes, and CFR regulations. Defaults to case-law search (hybrid or boolean terms-and-connectors with court, jurisdiction level, date, judge, reporter, and treatment filters), or set scope='statute' (or pass a USC/CFR citation) for direct statutory and regulatory text lookup.",
+    {
+      q: external_exports.string().min(3).max(500).describe("Search query (natural language or terms-and-connectors), or USC/CFR citation when scope='statute'"),
+      scope: external_exports.enum(["cases", "statute"]).optional().describe("Search target: 'cases' (federal/state opinions) or 'statute' (USC/CFR lookup); auto-detects USC/CFR cites when omitted"),
+      mode: external_exports.enum(["hybrid", "boolean"]).optional().describe("Case-law search lane: hybrid (default) or boolean (terms-and-connectors)"),
+      topK: external_exports.number().int().min(1).max(25).optional().describe("Max hits to return (1\u201325)"),
+      offset: external_exports.number().int().min(0).max(500).optional().describe("Pagination offset"),
+      sort: external_exports.enum(["relevance", "date_desc", "date_asc", "court_rank"]).optional().describe("Result ordering"),
+      groupBy: external_exports.enum(["opinion", "paragraph"]).optional().describe("One hit per opinion (default) or per matched paragraph"),
+      court: external_exports.string().max(200).optional().describe("Court id(s), comma-separated (e.g. 'scotus,ca9')"),
+      level: external_exports.string().max(120).optional().describe("Court level filter (e.g. 'federal_supreme,federal_appellate')"),
+      after: external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Decided on or after YYYY-MM-DD"),
+      before: external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Decided on or before YYYY-MM-DD"),
+      judge: external_exports.string().max(120).optional().describe("Authoring judge name"),
+      reporter: external_exports.string().max(60).optional().describe("Reporter series filter (e.g. 'U.S.', 'F.3d')"),
+      treatment: external_exports.enum(["any", "clean", "negative", "overruled"]).optional().describe("Filter by subsequent citator treatment"),
+      reported: external_exports.enum(["reported", "unreported"]).optional().describe("Filter by published vs unpublished opinions"),
+      within: external_exports.string().max(300).optional().describe("Search-within-results terms (comma-separated)")
+    },
+    (args) => runResearchSearch(client, args, researchOpts)
+  );
+  tool(
+    { name: "litco_research_citator", product: "litlex", write: false },
+    "Look up subsequent appellate history, good-law treatment status, and citing decisions for an opinion. Pass either opinionId or a reporter cite (e.g. '550 U.S. 544'); when given cite, resolves the opinion first. Set includeAuthorities=true to also return the opinion's table of cited authorities.",
+    {
+      opinionId: external_exports.string().min(1).max(128).optional().describe("Opinion id (UUID or short id)"),
+      cite: external_exports.string().min(3).max(200).optional().describe("Case citation to resolve and Shepardize (e.g. '550 U.S. 544')"),
+      treatment: external_exports.string().max(64).optional().describe("Filter citing opinions by treatment (e.g. 'negative', 'overruled', 'distinguished', 'followed')"),
+      limit: external_exports.number().int().min(1).max(20).optional().describe("Max citing decisions to return (1\u201320)"),
+      includeAuthorities: external_exports.boolean().optional().describe("When true, also return the opinion's table of cited authorities")
+    },
+    (args) => runResearchCitator(client, args, researchOpts)
+  );
+  const citeCheckItemShape = external_exports.object({
+    kind: external_exports.enum(["case", "statute", "bates"]).optional().describe("Target type: 'case' (reporter text), 'statute' (USC/CFR), or 'bates' (matter evidence document). Inferred automatically when omitted."),
+    cite: external_exports.string().min(1).max(200).optional().describe("Case or statute/CFR citation (e.g. '550 U.S. 544' or '17 U.S.C. \xA7 107')"),
+    opinionId: external_exports.string().min(1).max(128).optional().describe("LitCo opinion id (avoids resolving cite)"),
+    quote: external_exports.string().min(1).max(2e3).optional().describe("Claimed verbatim quotation to verify against reporter, statute, or matter document text"),
+    paragraphNumber: external_exports.number().int().min(1).optional().describe("Claimed paragraph pincite in an opinion"),
+    pincite: external_exports.union([external_exports.string().max(64), external_exports.number().int().min(1)]).optional().describe("Claimed page or paragraph pincite"),
+    matterId: external_exports.string().min(1).max(128).optional().describe("Matter id (required when verifying a Bates number without documentId)"),
+    bates: external_exports.string().min(1).max(100).optional().describe("Matter Bates number to verify (e.g. 'ACME-000123')"),
+    documentId: external_exports.string().min(1).max(128).optional().describe("Matter document id (alternative to matterId + bates)"),
+    checkTreatment: external_exports.boolean().optional().describe("Check subsequent good-law citator treatment for case citations (default true)")
+  });
+  tool(
+    { name: "litco_cite_check", product: "litlex", write: false },
+    "Deterministic quote, pincite, and good-law treatment verifier across BOTH LitCo's verified case-law/statute corpus AND your matter's Bates-numbered discovery documents. Returns structured pass/warning/fail/unchecked results per citation with exact verified status, word-level quote diffs, pincite accuracy, and citator treatment. Check a single citation directly, pass a mixed batch in `citations` (up to 25 case/statute/Bates items), or pass `briefText` / `briefDocumentId` for full-brief checking.",
+    {
+      kind: external_exports.enum(["case", "statute", "bates"]).optional().describe("Target type for single-citation check (inferred automatically when omitted)"),
+      cite: external_exports.string().min(1).max(200).optional().describe("Single case or statute/CFR citation to verify"),
+      opinionId: external_exports.string().min(1).max(128).optional().describe("Opinion id for single-citation check"),
+      quote: external_exports.string().min(1).max(2e3).optional().describe("Claimed quotation for single-citation check"),
+      paragraphNumber: external_exports.number().int().min(1).optional().describe("Claimed paragraph pincite for single-citation check"),
+      pincite: external_exports.union([external_exports.string().max(64), external_exports.number().int().min(1)]).optional().describe("Claimed page or paragraph pincite"),
+      matterId: external_exports.string().min(1).max(128).optional().describe("Matter id (for Bates lookup or matter-scoped brief checks)"),
+      bates: external_exports.string().min(1).max(100).optional().describe("Single matter Bates number to verify"),
+      documentId: external_exports.string().min(1).max(128).optional().describe("Single matter document id to verify"),
+      checkTreatment: external_exports.boolean().optional().describe("Check subsequent good-law treatment for case citations (default true)"),
+      citations: external_exports.array(citeCheckItemShape).min(1).max(25).optional().describe("Batch of 1\u201325 case, statute/CFR, and/or matter Bates citations to verify in one call"),
+      briefText: external_exports.string().min(1).max(5e5).optional().describe("Full brief or memo text to run deterministic brief cite-check against"),
+      briefDocumentId: external_exports.string().min(1).max(128).optional().describe("Matter document id of a brief to cite-check (requires matterId)"),
+      briefName: external_exports.string().max(200).optional().describe("Optional label for the brief report")
+    },
+    (args) => runCiteCheck(client, args, researchOpts)
+  );
   return registered;
 }
 async function serve(client, opts) {
@@ -22313,7 +23759,27 @@ async function serve(client, opts) {
 }
 
 // src/cli.ts
+var stdoutLog = (line) => process.stdout.write(line + "\n");
 var stderrLog = (line) => process.stderr.write(line + "\n");
+var USAGE = [
+  "LitCo MCP connector (litco-mcp)",
+  "",
+  "Commands:",
+  "  litco-mcp [--firm <slug> | --url <https://...>] [--read-only]",
+  "      Run the stdio MCP server.",
+  '  litco-mcp login [--firm <slug> | --url <https://...>] [--client cursor|claude-code|chatgpt|grokbot|other] [--name "\u2026"]',
+  "      Sign in with your browser and save an origin-bound 0600 connection token.",
+  `  litco-mcp mcp config [--client ${MCP_CONFIG_CLIENTS.join("|")}] [--firm <slug> | --url <https://...>] [--json] [--write] [--config-path <file>] [--read-only] [--auth-env]`,
+  "      Generate (or safely merge with --write) MCP configuration for any client. Alias: setup-mcp.",
+  "  litco-mcp firms",
+  "      List saved firm profiles.",
+  "  litco-mcp use <firm>",
+  "      Switch the active firm profile.",
+  "  litco-mcp whoami [--firm <slug> | --url <https://...>]",
+  "      Show who the connection acts as.",
+  "  litco-mcp logout [--firm <slug> | --all]",
+  "      Forget a saved token (revoke it in LitCo \u2192 Settings \u2192 Connections too)."
+].join("\n");
 function flag(args, name) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -22335,8 +23801,56 @@ function flag(args, name) {
 async function main(argv = process.argv.slice(2), opts = {}) {
   const env = opts.env ?? process.env;
   const log = opts.log ?? stderrLog;
+  const out = opts.out ?? opts.log ?? stdoutLog;
+  if (argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
+    out(USAGE);
+    return 0;
+  }
   const [cmd = "serve", ...rest] = argv[0]?.startsWith("--") ? ["serve", ...argv] : argv;
   try {
+    if (cmd === "mcp" || cmd === "setup-mcp") {
+      const configArgs = cmd === "mcp" ? rest[0] === "config" ? rest.slice(1) : null : rest;
+      if (!configArgs) {
+        throw new ConfigError(
+          `Usage: litco-mcp mcp config [--client ${MCP_CONFIG_CLIENTS.join("|")}] [--firm <slug> | --url <https://...>] [--json] [--write]`
+        );
+      }
+      const client2 = validateMcpConfigClient(flag(configArgs, "--client") ?? "generic");
+      const firm2 = flag(configArgs, "--firm");
+      const url2 = flag(configArgs, "--url");
+      const serverName = flag(configArgs, "--name");
+      const command = flag(configArgs, "--command");
+      const configPathFlag = flag(configArgs, "--config-path");
+      const jsonMode = configArgs.includes("--json");
+      const writeMode = configArgs.includes("--write");
+      const readOnly2 = configArgs.includes("--read-only") || env.LITCO_READ_ONLY === "1";
+      const authEnv = configArgs.includes("--auth-env");
+      const generated = await buildMcpConfig({
+        client: client2,
+        firm: firm2,
+        url: url2,
+        serverName,
+        command,
+        readOnly: readOnly2,
+        authEnv,
+        env,
+        platform: opts.platform,
+        homeDir: opts.homeDir
+      });
+      let writtenTo;
+      if (writeMode) {
+        const targetPath = configPathFlag ?? generated.defaultConfigPath;
+        if (!targetPath) {
+          throw new ConfigError(
+            client2 === "chatgpt" || client2 === "copilot" ? `--write is only for local desktop/IDE config files; ${client2} is configured via its connector UI using the printed endpoint (or pass --config-path <file> to save a local stdio config).` : `--write for --client ${client2} requires --config-path <file>.`
+          );
+        }
+        const saved = await writeMcpConfig(targetPath, generated.serverName, generated.serverEntry);
+        writtenTo = saved.path;
+      }
+      out(formatMcpConfigOutput(generated, { json: jsonMode, writtenTo }));
+      return 0;
+    }
     if (cmd === "login") {
       const firm2 = flag(rest, "--firm");
       const url2 = flag(rest, "--url");
@@ -22414,14 +23928,16 @@ async function main(argv = process.argv.slice(2), opts = {}) {
       return 0;
     }
     const readOnly = env.LITCO_READ_ONLY === "1" || rest.includes("--read-only");
-    await (opts.serveImpl ?? serve)(client, { readOnly });
+    const researchCfg = resolveResearchApiConfig(env);
+    const researchApi = researchCfg ? new ResearchApiClient(researchCfg, opts.fetchImpl) : void 0;
+    await (opts.serveImpl ?? serve)(client, { readOnly, ...researchApi ? { researchApi } : {} });
     return -1;
   } catch (e) {
     log(e instanceof Error ? e.message : String(e));
     return 1;
   }
 }
-var isEntry = process.argv[1] && /litco-mcp(\.mjs)?$|cli\.(ts|js)$/.test(process.argv[1]);
+var isEntry = process.argv[1] && /(?:litco-mcp|litco)(\.mjs)?$|cli\.(ts|js)$/.test(process.argv[1]);
 if (isEntry) {
   void main().then((code) => {
     if (code >= 0) process.exit(code);

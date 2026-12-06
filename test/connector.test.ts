@@ -111,9 +111,14 @@ describe("tool registry", () => {
 
   it("a firm key (lkf_) gets LitCo Research only", () => {
     const { server, names } = fakeServer();
-    registerTools(server, firm, { readOnly: false });
+    const specs = registerTools(server, firm, { readOnly: false });
     expect(names.length).toBeGreaterThan(0);
-    expect(names.every((n) => n.startsWith("litlex_"))).toBe(true);
+    expect(specs.every((s) => s.product === "litlex")).toBe(true);
+    expect(names).toContain("litco_research_search");
+    expect(names).toContain("litco_research_citator");
+    expect(names).toContain("litco_cite_check");
+    expect(names).toContain("litlex_search");
+    expect(names.every((n) => n.startsWith("litlex_") || n.startsWith("litco_research_") || n === "litco_cite_check")).toBe(true);
   });
 
   it("never registers an admin, export, launch or credential tool", () => {

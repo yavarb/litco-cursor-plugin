@@ -1,8 +1,12 @@
 // litco-mcp — the LitCo agent connector.
 //
 //   litco-mcp [--firm <slug> | --url <https://...>] [--read-only]
-//                               run the stdio MCP server (what Cursor / Claude Code start)
-//   litco-mcp login [--firm <slug> | --url <https://...>] [--client cursor|claude-code|grokbot|other] [--name "…"]
+//                               run the stdio MCP server (what Cursor / Claude Code / Claude Desktop start)
+//   litco-mcp login [--firm <slug> | --url <https://...>] [--client cursor|claude-code|chatgpt|grokbot|other] [--name "…"]
+//   litco-mcp mcp config [--client claude-desktop|claude-code|cursor|chatgpt|copilot|generic]
+//                        [--firm <slug> | --url <https://...>] [--json] [--write] [--config-path <file>]
+//                        [--name <server>] [--command <path>] [--read-only] [--auth-env]
+//   litco-mcp setup-mcp [...]   alias for `mcp config`
 //   litco-mcp firms             list saved firm profiles
 //   litco-mcp use <firm>        switch the active firm profile
 //   litco-mcp logout [--firm <slug> | --all]
@@ -12,25 +16,55 @@
 //
 // Env: LITCO_CONNECTION_TOKEN (lku_…) or LITCO_API_KEY (lkf_…, LitCo Research only),
 // LITCO_API_BASE_URL (overrides the active profile's saved address; default https://app.litco.ai),
-// LITCO_READ_ONLY=1.
+// LITCO_READ_ONLY=1, and optional LITCO_RESEARCH_API_URL + LITCO_RESEARCH_API_KEY (llx_…).
 // stdout belongs to the MCP protocol in server mode: messages go to stderr.
 
 import { hostname } from "node:os";
 import {
   ConfigError,
   LitcoClient,
+  ResearchApiClient,
   clearCredential,
   listProfiles,
   removeProfile,
   resolveBaseUrl,
   resolveConnection,
+  resolveResearchApiConfig,
   useProfile,
   validateFirmSlug,
 } from "./client.js";
 import { CLIENT_IDS, login, type ClientId } from "./login.js";
+import {
+  MCP_CONFIG_CLIENTS,
+  buildMcpConfig,
+  formatMcpConfigOutput,
+  validateMcpConfigClient,
+  writeMcpConfig,
+} from "./mcp-config.js";
 import { serve } from "./mcp-server.js";
 
+const stdoutLog = (line: string) => process.stdout.write(line + "\n");
 const stderrLog = (line: string) => process.stderr.write(line + "\n");
+
+const USAGE = [
+  "LitCo MCP connector (litco-mcp)",
+  "",
+  "Commands:",
+  "  litco-mcp [--firm <slug> | --url <https://...>] [--read-only]",
+  "      Run the stdio MCP server.",
+  "  litco-mcp login [--firm <slug> | --url <https://...>] [--client cursor|claude-code|chatgpt|grokbot|other] [--name \"…\"]",
+  "      Sign in with your browser and save an origin-bound 0600 connection token.",
+  `  litco-mcp mcp config [--client ${MCP_CONFIG_CLIENTS.join("|")}] [--firm <slug> | --url <https://...>] [--json] [--write] [--config-path <file>] [--read-only] [--auth-env]`,
+  "      Generate (or safely merge with --write) MCP configuration for any client. Alias: setup-mcp.",
+  "  litco-mcp firms",
+  "      List saved firm profiles.",
+  "  litco-mcp use <firm>",
+  "      Switch the active firm profile.",
+  "  litco-mcp whoami [--firm <slug> | --url <https://...>]",
+  "      Show who the connection acts as.",
+  "  litco-mcp logout [--firm <slug> | --all]",
+  "      Forget a saved token (revoke it in LitCo → Settings → Connections too).",
+].join("\n");
 
 function flag(args: string[], name: string): string | undefined {
   for (let i = 0; i < args.length; i++) {
@@ -54,16 +88,72 @@ function flag(args: string[], name: string): string | undefined {
 export interface MainOptions {
   env?: NodeJS.ProcessEnv;
   log?: (line: string) => void;
+  out?: (line: string) => void;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
   serveImpl?: typeof serve;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
 }
 
 export async function main(argv: string[] = process.argv.slice(2), opts: MainOptions = {}): Promise<number> {
   const env = opts.env ?? process.env;
   const log = opts.log ?? stderrLog;
+  const out = opts.out ?? opts.log ?? stdoutLog;
+  if (argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
+    out(USAGE);
+    return 0;
+  }
   const [cmd = "serve", ...rest] = argv[0]?.startsWith("--") ? ["serve", ...argv] : argv;
   try {
+    if (cmd === "mcp" || cmd === "setup-mcp") {
+      const configArgs = cmd === "mcp" ? (rest[0] === "config" ? rest.slice(1) : null) : rest;
+      if (!configArgs) {
+        throw new ConfigError(
+          `Usage: litco-mcp mcp config [--client ${MCP_CONFIG_CLIENTS.join("|")}] [--firm <slug> | --url <https://...>] [--json] [--write]`,
+        );
+      }
+      const client = validateMcpConfigClient(flag(configArgs, "--client") ?? "generic");
+      const firm = flag(configArgs, "--firm");
+      const url = flag(configArgs, "--url");
+      const serverName = flag(configArgs, "--name");
+      const command = flag(configArgs, "--command");
+      const configPathFlag = flag(configArgs, "--config-path");
+      const jsonMode = configArgs.includes("--json");
+      const writeMode = configArgs.includes("--write");
+      const readOnly = configArgs.includes("--read-only") || env.LITCO_READ_ONLY === "1";
+      const authEnv = configArgs.includes("--auth-env");
+
+      const generated = await buildMcpConfig({
+        client,
+        firm,
+        url,
+        serverName,
+        command,
+        readOnly,
+        authEnv,
+        env,
+        platform: opts.platform,
+        homeDir: opts.homeDir,
+      });
+
+      let writtenTo: string | undefined;
+      if (writeMode) {
+        const targetPath = configPathFlag ?? generated.defaultConfigPath;
+        if (!targetPath) {
+          throw new ConfigError(
+            client === "chatgpt" || client === "copilot"
+              ? `--write is only for local desktop/IDE config files; ${client} is configured via its connector UI using the printed endpoint (or pass --config-path <file> to save a local stdio config).`
+              : `--write for --client ${client} requires --config-path <file>.`,
+          );
+        }
+        const saved = await writeMcpConfig(targetPath, generated.serverName, generated.serverEntry);
+        writtenTo = saved.path;
+      }
+
+      out(formatMcpConfigOutput(generated, { json: jsonMode, writtenTo }));
+      return 0;
+    }
     if (cmd === "login") {
       const firm = flag(rest, "--firm");
       const url = flag(rest, "--url");
@@ -141,7 +231,9 @@ export async function main(argv: string[] = process.argv.slice(2), opts: MainOpt
       return 0;
     }
     const readOnly = env.LITCO_READ_ONLY === "1" || rest.includes("--read-only");
-    await (opts.serveImpl ?? serve)(client, { readOnly });
+    const researchCfg = resolveResearchApiConfig(env);
+    const researchApi = researchCfg ? new ResearchApiClient(researchCfg, opts.fetchImpl) : undefined;
+    await (opts.serveImpl ?? serve)(client, { readOnly, ...(researchApi ? { researchApi } : {}) });
     return -1; // keep running; the transport owns the process
   } catch (e) {
     log(e instanceof Error ? e.message : String(e));
@@ -149,7 +241,7 @@ export async function main(argv: string[] = process.argv.slice(2), opts: MainOpt
   }
 }
 
-const isEntry = process.argv[1] && /litco-mcp(\.mjs)?$|cli\.(ts|js)$/.test(process.argv[1]);
+const isEntry = process.argv[1] && /(?:litco-mcp|litco)(\.mjs)?$|cli\.(ts|js)$/.test(process.argv[1]);
 if (isEntry) {
   void main().then((code) => {
     if (code >= 0) process.exit(code);

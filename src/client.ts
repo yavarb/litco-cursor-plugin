@@ -393,6 +393,16 @@ export async function listProfiles(env: NodeJS.ProcessEnv = process.env): Promis
     });
 }
 
+/** Non-sensitive active profile metadata (never exposes the token). */
+export async function getActiveProfileSummary(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ name: string; baseUrl: string } | null> {
+  const store = await readCredentialStore(env);
+  if (!store.activeProfile) return null;
+  const active = store.profiles[store.activeProfile];
+  return active ? { name: store.activeProfile, baseUrl: active.baseUrl } : null;
+}
+
 function resolveProfileKey(store: CredentialStore, selector: string): string | null {
   const trimmed = selector.trim();
   if (!trimmed) return null;
@@ -599,4 +609,131 @@ export async function postForm(
   });
   const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   return { status: res.status, body };
+}
+
+export interface ResearchApiConfig {
+  baseUrl: string;
+  apiKey: string;
+}
+
+const RESEARCH_KEY_RE = /^llx_[A-Za-z0-9_-]{16,128}$/;
+
+/**
+ * Resolve optional standalone LitCo Research API credentials (`LITCO_RESEARCH_API_URL`
+ * + `LITCO_RESEARCH_API_KEY`). Completely isolated from firm shard credentials so
+ * a user connection token (`lku_`) or firm key (`lkf_`) is never sent to a
+ * separate Research API origin.
+ */
+export function resolveResearchApiConfig(env: NodeJS.ProcessEnv = process.env): ResearchApiConfig | null {
+  const rawUrl = envValue(env.LITCO_RESEARCH_API_URL);
+  const rawKey = envValue(env.LITCO_RESEARCH_API_KEY);
+  if (!rawUrl && !rawKey) return null;
+  if (!rawUrl || !rawKey) {
+    throw new ConfigError(
+      "Set both LITCO_RESEARCH_API_URL and LITCO_RESEARCH_API_KEY together, or leave both unset to route research through your firm's LitCo address.",
+    );
+  }
+  const baseUrl = normalizeBaseUrl(rawUrl, "LITCO_RESEARCH_API_URL");
+  if (tokenKind(rawKey) !== null) {
+    throw new ConfigError(
+      "LITCO_RESEARCH_API_KEY must be a standalone Research API key (llx_…), not a LitCo connection token or firm key.",
+    );
+  }
+  if (!RESEARCH_KEY_RE.test(rawKey)) {
+    throw new ConfigError("LITCO_RESEARCH_API_KEY must be a valid Research API key starting with llx_.");
+  }
+  return { baseUrl, apiKey: rawKey };
+}
+
+/**
+ * Isolated HTTP client for direct LitCo Research `/v1/*` endpoints.
+ * Only sends its own `llx_` key to its own origin, never follows redirects,
+ * and never echoes the key in errors.
+ */
+export class ResearchApiClient {
+  readonly baseUrl: string;
+
+  constructor(
+    config: ResearchApiConfig,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {
+    this.baseUrl = normalizeBaseUrl(config.baseUrl, "LITCO_RESEARCH_API_URL");
+    if (tokenKind(config.apiKey) !== null || !RESEARCH_KEY_RE.test(config.apiKey)) {
+      throw new ConfigError("LITCO_RESEARCH_API_KEY must be a valid Research API key starting with llx_.");
+    }
+    this.apiKey = config.apiKey;
+  }
+
+  private readonly apiKey: string;
+
+  url(path: string, query?: RequestOptions["query"]): string {
+    if (!path.startsWith("/v1/")) throw new Error("Research API path must start with /v1/");
+    const u = new URL(path, this.baseUrl);
+    if (u.origin !== this.baseUrl) throw new ConfigError("Research API URL origin mismatch.");
+    for (const [k, v] of Object.entries(query ?? {})) {
+      if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, String(v));
+    }
+    return u.toString();
+  }
+
+  async request<T = unknown>(path: string, opts: RequestOptions = {}): Promise<T> {
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${this.apiKey}`,
+      accept: "application/json",
+      "user-agent": USER_AGENT,
+    };
+    let body: BodyInit | undefined;
+    if (opts.json !== undefined) {
+      headers["content-type"] = "application/json";
+      body = JSON.stringify(opts.json);
+    }
+    const res = await this.fetchImpl(this.url(path, opts.query), {
+      method: opts.method ?? "GET",
+      headers,
+      body,
+      redirect: "error",
+    });
+    if (!res.ok) {
+      let code = "";
+      let message = "";
+      try {
+        const j = (await res.json()) as {
+          error?: unknown;
+          message?: unknown;
+          detail?: unknown;
+        };
+        if (j.error && typeof j.error === "object") {
+          const nested = j.error as { code?: unknown; message?: unknown };
+          code = typeof nested.code === "string" ? nested.code : "";
+          message = typeof nested.message === "string" ? nested.message.trim().slice(0, 500) : "";
+        } else {
+          code = typeof j.error === "string" ? j.error : "";
+          message =
+            typeof j.message === "string"
+              ? j.message.trim().slice(0, 500)
+              : typeof j.detail === "string"
+                ? j.detail.trim().slice(0, 500)
+                : "";
+        }
+      } catch {
+        // non-JSON error body
+      }
+      if (res.status === 401) {
+        throw new ApiError(401, code || "unauthorized", "LitCo Research API refused the key (unknown, revoked, or expired).");
+      }
+      if (res.status === 429) {
+        throw new ApiError(429, code || "rate_limited", "LitCo Research API rate limit exceeded — wait a moment and retry.");
+      }
+      throw new ApiError(
+        res.status,
+        code,
+        message
+          ? `LitCo Research API returned HTTP ${res.status}${code ? ` (${code})` : ""}: ${message}`
+          : `LitCo Research API returned HTTP ${res.status}${code ? ` (${code})` : ""}.`,
+      );
+    }
+    const ct = res.headers.get("content-type") ?? "";
+    if (!ct.includes("json")) return (await res.text()) as T;
+    return (await res.json()) as T;
+  }
 }
